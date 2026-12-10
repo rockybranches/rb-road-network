@@ -62,6 +62,12 @@ Workspaces
   everybody (the map page puts it in the links it makes). The sample workspace itself is opened
   only with the key in the SAMPLE_WORKSPACE_KEY secret, if that is set.
 
+  The cookie belongs to the whole browser, so a page can be left behind:
+  another tab switches workspace, and this one still shows the old one. The
+  map page therefore names the workspace it is showing in `X-RB-Workspace`,
+  and a request that names a workspace other than the caller's is refused
+  with 409 and `workspace_changed`, before it reads or stores anything.
+
   The first three routes above read no stored rows and need no workspace.
   `scheduled` removes workspaces that never did anything (see `purge`).
 """
@@ -227,6 +233,11 @@ class Conflict(Exception):
     """The request is valid but cannot be met yet; the message says why."""
 
 
+class WorkspaceChanged(Exception):
+    """The page that sent the request is showing a workspace the browser
+    no longer uses; it must reload before it reads or stores anything."""
+
+
 class Refused(Exception):
     """The caller may not do this; `status` is 401 or 403."""
 
@@ -333,6 +344,15 @@ class Default(WorkerEntrypoint):
             reply = _json({"error": "not found"}, 404)
         except Conflict as exc:
             reply = _json({"error": str(exc)}, 409)
+        except WorkspaceChanged:
+            reply = _json(
+                {
+                    "error": "This browser has switched to another workspace. "
+                    "Reload the page to carry on.",
+                    "workspace_changed": True,
+                },
+                409,
+            )
         except Exception:
             traceback.print_exc()  # goes to the Worker's logs
             reply = _json({"error": "internal error"}, 500)
@@ -372,6 +392,9 @@ class Default(WorkerEntrypoint):
         ):
             raise NotFound
         w = (await self.enter(session))["id"]
+        showing = session.header("x-rb-workspace")
+        if showing and showing != w:
+            raise WorkspaceChanged
         match (method, parts):
             case ("GET", ["workspace"]):
                 return _json(_public(session.workspace))

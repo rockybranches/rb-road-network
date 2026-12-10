@@ -375,6 +375,57 @@ def test_a_browser_can_show_its_key_and_another_can_use_it(h):
         assert "set-cookie" not in resp.headers
 
 
+# -- a page left behind by a switch --------------------------------------------
+
+
+def test_a_page_showing_another_workspace_is_refused_before_it_stores_anything(h):
+    """Two tabs share the cookie. One switches to the sample workspace; the
+    other still shows the visitor's own, and must not save into the sample."""
+    owner = _owner(h)  # only to set the secret
+    tab = h.browser()
+    tab.call("POST", "/api/analyses", {**start(), "label": "Mine"})
+    mine = tab.call("GET", "/api/workspace").json()["id"]
+    showing = {"x-rb-workspace": mine}
+    assert tab.call("POST", "/api/analyses", {**start(), "label": "Also mine"}, headers=showing).status == 201
+
+    # Another tab of the same browser switches; the cookie changes for both.
+    assert tab.call("POST", "/api/workspace/switch", {"key": SAMPLE_KEY}).status == 200
+    csv = _csv("A")
+    for method, path, body in [
+        ("POST", "/api/analyses", {**start(), "label": "Meant to be private"}),
+        ("POST", "/api/batches", {"csv": csv, "label": "Meant to be private"}),
+        ("GET", "/api/analyses", None),
+        ("GET", "/api/batches", None),
+        ("GET", "/api/workspace/key", None),
+    ]:
+        resp = tab.call(method, path, body, headers=showing)
+        assert resp.status == 409, (method, path, resp.body)
+        assert resp.json()["workspace_changed"] is True
+        assert "key" not in resp.json()
+    # Nothing reached the sample data, so nothing reaches new visitors.
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'") == [(0,)]
+    assert h.sql("SELECT count(*) FROM batches WHERE workspace_id = 'sample'") == [(0,)]
+    assert h.browser().call("GET", "/api/analyses").json() == {"analyses": []}
+    assert owner.call("GET", "/api/analyses").json() == {"analyses": []}
+
+    # Once the page has reloaded it names the workspace it is really in.
+    now = tab.call("GET", "/api/workspace").json()
+    assert now["sample"] is True
+    ok = tab.call("POST", "/api/analyses", {**start(), "label": "A sample"}, headers={"x-rb-workspace": now["id"]})
+    assert ok.status == 201
+
+
+def test_requests_that_name_no_workspace_are_unaffected(h):
+    # The command-line client and curl send no such header.
+    made = h.browser().call("POST", "/api/workspace").json()
+    auth = {"authorization": f"Bearer {made['key']}"}
+    assert h.browser().call("POST", "/api/analyses", start(), headers=auth).status == 201
+    right = {**auth, "x-rb-workspace": made["id"]}
+    assert h.browser().call("GET", "/api/analyses", headers=right).status == 200
+    wrong = {**auth, "x-rb-workspace": "someoneelse"}
+    assert h.browser().call("GET", "/api/analyses", headers=wrong).status == 409
+
+
 # -- requests from other sites -----------------------------------------------
 
 

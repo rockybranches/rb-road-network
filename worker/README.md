@@ -94,6 +94,13 @@ exactly as a row that does not exist.
 Requests that change something are refused when a browser sends them from
 another site's page (the `Origin` header must be the Worker's own address).
 
+The cookie belongs to the whole browser, so all its tabs share one
+workspace. When one tab switches to another key the others reload, and the
+Worker refuses any request from a page that is still showing the workspace
+the browser has left (the page names it in `X-RB-Workspace`; the answer is
+409 with `workspace_changed`), so nothing is saved into a workspace the page
+is not showing.
+
 ## Build the data
 
 The ingest tools need numpy, pyogrio and shapely, which are the `ingest`

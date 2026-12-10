@@ -30,6 +30,25 @@ function el(tag, props = {}, ...children) {
 let workspaceReady = null;
 const WORKSPACE_LOCK = "rb-road-network-workspace";
 
+// The cookie is also why a page can fall behind: when another tab switches
+// workspace, this one still shows the old one, and what it saved next would
+// land in the new one unseen. Two things prevent that. Every request names
+// the workspace this page is showing, and the Worker refuses it if the
+// browser has moved on (see `api`). And a tab that switches tells the
+// others, so they start afresh at once instead of on their next request.
+let workspaceId = null;
+const workspaceNews =
+  typeof BroadcastChannel === "function" ? new BroadcastChannel(WORKSPACE_LOCK) : null;
+
+// Everything on screen belongs to the workspace just left: load the page
+// again, without the link to an analysis or batch of that workspace.
+function startAfresh() {
+  history.replaceState(null, "", location.pathname);
+  location.reload();
+}
+
+if (workspaceNews) workspaceNews.onmessage = startAfresh;
+
 function ensureWorkspace() {
   if (!workspaceReady) {
     const ask = () => api("/api/workspace");
@@ -47,10 +66,11 @@ const needsWorkspace = (path) =>
 
 async function api(path, { method = "GET", body } = {}) {
   if (needsWorkspace(path)) await ensureWorkspace();
-  const init = { method };
+  const init = { method, headers: {} };
+  if (workspaceId) init.headers["x-rb-workspace"] = workspaceId;
   if (body !== undefined) {
     init.body = JSON.stringify(body);
-    init.headers = { "content-type": "application/json" };
+    init.headers["content-type"] = "application/json";
   }
   const res = await fetch(path, init);
   let data = null;
@@ -59,6 +79,7 @@ async function api(path, { method = "GET", body } = {}) {
   } catch {
     // Not JSON; fall through to the status check.
   }
+  if (res.status === 409 && data && data.workspace_changed) startAfresh();
   if (!res.ok) {
     const error = new Error((data && data.error) || `Request failed (${res.status})`);
     error.status = res.status;
@@ -850,6 +871,7 @@ $("#batch-form").addEventListener("submit", async (event) => {
 // ---------------------------------------------------------- workspace
 
 function showWorkspace(workspace) {
+  workspaceId = workspace ? workspace.id : null;
   $("#workspace-id").textContent = workspace
     ? workspace.sample
       ? "the sample data"
@@ -896,9 +918,8 @@ $("#workspace-form").addEventListener("submit", async (event) => {
     showError($("#workspace-error"), error.message);
     return;
   }
-  // Everything on screen belongs to the workspace just left: start afresh.
-  history.replaceState(null, "", location.pathname);
-  location.reload();
+  if (workspaceNews) workspaceNews.postMessage("switched");
+  startAfresh();
 });
 
 // -------------------------------------------------------------- start
