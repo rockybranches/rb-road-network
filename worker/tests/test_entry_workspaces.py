@@ -460,6 +460,68 @@ def test_a_workspace_in_use_is_noted_and_its_cookie_renewed(h):
     assert h.sql("SELECT changed_at FROM workspaces WHERE id <> 'sample'") == [(changed,)]
 
 
+def test_a_request_that_changes_nothing_does_not_count_as_use(h):
+    """Only a workspace that really ran, deleted or built something is kept
+    from the cleanup; a request that was refused is not use."""
+    _, sample_aid, sample_batch = _sample_data(h)
+    other = h.browser()
+    theirs = other.call("POST", "/api/analyses", start()).json()["id"]
+    visitor = h.browser()
+    [copy] = visitor.call("GET", "/api/analyses").json()["analyses"]
+    [batch] = visitor.call("GET", "/api/batches").json()["batches"]
+    rows = visitor.call("GET", f"/api/batches/{batch['id']}").json()["analyses"]
+    done_row = next(r for r in rows if r["status"] == "done")
+
+    def untouched():
+        return h.sql(
+            "SELECT changed_at FROM workspaces WHERE id = ?1",
+            visitor.call("GET", "/api/workspace").json()["id"],
+        ) == [(None,)]
+
+    refused = [
+        ("POST", "/api/analyses", {"lat": 95, "lon": 0}, 400),  # out of range
+        ("POST", "/api/analyses", {**start(), "lat": 10, "lon": 10}, 400),  # no road data
+        ("POST", "/api/batches", {"csv": "not,a,sites,file\n"}, 400),
+        ("POST", "/api/batches", {}, 400),
+        ("DELETE", "/api/analyses/doesnotexist", None, 404),
+        ("DELETE", f"/api/analyses/{theirs}", None, 404),
+        ("DELETE", "/api/batches/doesnotexist", None, 404),
+        ("POST", "/api/analyses/doesnotexist/run", None, 404),
+        ("POST", "/api/analyses/doesnotexist/detail", None, 404),
+        ("POST", f"/api/analyses/{theirs}/detail", None, 404),
+        ("POST", "/api/nothing-here", None, 404),
+        # Running a row that is already done changes nothing either.
+        ("POST", f"/api/analyses/{done_row['id']}/run", None, 200),
+    ]
+    for method, path, body, status in refused:
+        resp = visitor.call(method, path, body)
+        assert resp.status == status, (method, path, resp.body)
+        assert untouched(), (method, path)
+
+
+@pytest.mark.parametrize("change", ["run", "batch", "run row", "detail", "delete", "delete batch"])
+def test_each_real_change_counts_as_use(h, change):
+    _sample_data(h)
+    visitor = h.browser()
+    [copy] = visitor.call("GET", "/api/analyses").json()["analyses"]
+    [batch] = visitor.call("GET", "/api/batches").json()["batches"]
+    rows = visitor.call("GET", f"/api/batches/{batch['id']}").json()["analyses"]
+    pending = next(r for r in rows if r["status"] == "pending")
+    wid = visitor.call("GET", "/api/workspace").json()["id"]
+    assert h.sql("SELECT changed_at FROM workspaces WHERE id = ?1", wid) == [(None,)]
+    method, path, body = {
+        "run": ("POST", "/api/analyses", start()),
+        "batch": ("POST", "/api/batches", {"csv": _csv("A")}),
+        "run row": ("POST", f"/api/analyses/{pending['id']}/run", None),
+        "detail": ("POST", f"/api/analyses/{copy['id']}/detail", None),
+        "delete": ("DELETE", f"/api/analyses/{copy['id']}", None),
+        "delete batch": ("DELETE", f"/api/batches/{batch['id']}", None),
+    }[change]
+    assert visitor.call(method, path, body).status in (200, 201, 202)
+    [(changed,)] = h.sql("SELECT changed_at FROM workspaces WHERE id = ?1", wid)
+    assert changed is not None
+
+
 # -- the migration -----------------------------------------------------------
 
 

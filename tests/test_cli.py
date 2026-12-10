@@ -528,6 +528,60 @@ def test_keys_are_kept_per_worker_address(config_dir):
     assert KeyStore().get("https://one.example") is None
 
 
+def test_commands_running_at_once_do_not_lose_each_others_keys(config_dir):
+    """Each save reads the file, adds a key and writes it back; without a
+    lock, two at once would each write a file missing the other's key."""
+    names = [f"https://worker{n}.example" for n in range(24)]
+    start = threading.Barrier(len(names))
+
+    def save(name):
+        start.wait()
+        KeyStore().put(name, "rbw_" + name)
+
+    threads = [threading.Thread(target=save, args=(name,)) for name in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    saved = json.loads((config_dir / "workspaces.json").read_text())
+    assert saved == {name: "rbw_" + name for name in names}
+    # Nothing but the store and its lock is left behind.
+    assert sorted(p.name for p in config_dir.iterdir()) == ["workspaces.json", "workspaces.json.lock"]
+    assert (config_dir / "workspaces.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_failed_save_leaves_the_saved_keys_as_they_were(config_dir, monkeypatch):
+    store = KeyStore()
+    store.put("https://one.example", "rbw_one")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("rb_road_network.client.os.replace", fail)
+        with pytest.raises(OSError):
+            store.put("https://two.example", "rbw_two")
+    assert json.loads((config_dir / "workspaces.json").read_text()) == {"https://one.example": "rbw_one"}
+    assert sorted(p.name for p in config_dir.iterdir()) == ["workspaces.json", "workspaces.json.lock"]
+    # The lock was let go, so the next save goes through.
+    store.put("https://two.example", "rbw_two")
+    assert KeyStore().get("https://two.example") == "rbw_two"
+
+
+def test_two_first_runs_at_once_share_one_workspace(worker, config_dir):
+    """Both find no saved key and have the Worker make a workspace; the one
+    that saves second takes up the first one's key instead of its own."""
+    first, second = Client(worker.url), Client(worker.url)
+    assert first.key_store.get(worker.url) is None and second.key_store.get(worker.url) is None
+    first.new_workspace_key(replace=False)
+    second.new_workspace_key(replace=False)
+    assert len(worker.keys) == 2
+    assert first.workspace_key() == second.workspace_key() == list(worker.keys)[0]
+    assert first.new_workspace is not None and second.new_workspace is None
+    assert first.workspace()["id"] == second.workspace()["id"] == "w1"
+    assert json.loads((config_dir / "workspaces.json").read_text()) == {worker.url: list(worker.keys)[0]}
+
+
 def test_a_key_the_worker_no_longer_knows_is_explained(worker, tmp_path, config_dir):
     (config_dir / "workspaces.json").write_text(json.dumps({worker.url: "rbw_gone"}))
     result = invoke(worker, "run", "--lat", "33", "--lon", "-84", "-f", str(tmp_path / "a.tex"))

@@ -372,15 +372,13 @@ class Default(WorkerEntrypoint):
         ):
             raise NotFound
         w = (await self.enter(session))["id"]
-        if method != "GET":
-            await self.mark_changed(session)
         match (method, parts):
             case ("GET", ["workspace"]):
                 return _json(_public(session.workspace))
             case ("GET", ["workspace", "key"]):
                 return _json({**_public(session.workspace), "key": session.key})
             case ("POST", ["analyses"]):
-                return _json(await self.create_analysis(await self.body(request), w), 201)
+                return _json(await self.create_analysis(await self.body(request), session), 201)
             case ("GET", ["analyses"]):
                 return _json({"analyses": await self.list_analyses(w)})
             case ("GET", ["analyses", aid]):
@@ -393,16 +391,18 @@ class Default(WorkerEntrypoint):
             case ("GET", ["analyses", aid, "area.geojson"]):
                 return _text(json.dumps(await self.area(aid, w)), "application/geo+json")
             case ("POST", ["analyses", aid, "detail"]):
-                return _json(await self.request_details([await self.record(aid, w)]), 202)
+                records = [await self.record(aid, w)]
+                return _json(await self.request_details(records, session), 202)
             case ("GET", ["analyses", aid, "detail"]):
                 record = await self.record(aid, w)
                 return _json({"id": record["id"], "detail": record["detail"]})
             case ("GET", ["analyses", aid, "detail.geojson"]):
                 return await self.detail_file(await self.record(aid, w))
             case ("POST", ["analyses", aid, "run"]):
-                return _json(await self.run_analysis(aid, w))
+                return _json(await self.run_analysis(aid, session))
             case ("DELETE", ["analyses", aid]):
                 record = await self.record(aid, w)
+                await self.mark_changed(session)
                 await self.execute(
                     "DELETE FROM analyses WHERE id = ?1 AND workspace_id = ?2",
                     record["id"],
@@ -411,7 +411,7 @@ class Default(WorkerEntrypoint):
                 await self.delete_details([record])
                 return _json({"deleted": record["id"]})
             case ("POST", ["batches"]):
-                return _json(await self.create_batch(await self.body(request), w), 201)
+                return _json(await self.create_batch(await self.body(request), session), 201)
             case ("GET", ["batches"]):
                 return _json({"batches": await self.list_batches(w)})
             case ("GET", ["batches", bid]):
@@ -424,9 +424,10 @@ class Default(WorkerEntrypoint):
                 done = [a for a in batch["analyses"] if a["status"] == "done"]
                 if not done:
                     raise Conflict("no site in this batch has finished yet")
-                return _json(await self.request_details(done), 202)
+                return _json(await self.request_details(done, session), 202)
             case ("DELETE", ["batches", bid]):
                 batch = await self.batch(bid, w)
+                await self.mark_changed(session)
                 await self.execute(
                     "DELETE FROM analyses WHERE batch_id = ?1 AND workspace_id = ?2",
                     batch["id"],
@@ -527,7 +528,13 @@ class Default(WorkerEntrypoint):
         session.cookie = ws.set_cookie(key, ws.is_https(session.request.url))
 
     async def mark_changed(self, session):
-        """Note that the workspace is in use, so `purge` leaves it alone."""
+        """Note that the workspace is in use, so `purge` leaves it alone.
+
+        Called once a request is known to be valid and about its own rows,
+        just before the statement that changes them: a request that is
+        refused leaves the workspace untouched, and one that fails halfway
+        has already marked it.
+        """
         workspace = session.workspace
         if workspace["changed_at"] is None and workspace["id"] != ws.SAMPLE_ID:
             workspace["changed_at"] = _now()
@@ -646,9 +653,11 @@ class Default(WorkerEntrypoint):
             "counties_with_population": counts.with_population,
         }
 
-    async def create_analysis(self, data, w):
+    async def create_analysis(self, data, session):
+        w = session.workspace["id"]
         params = parse_params(data)
         result, area = await self.compute(params)
+        await self.mark_changed(session)
         row = {
             "id": _new_id(),
             "workspace_id": w,
@@ -680,11 +689,13 @@ class Default(WorkerEntrypoint):
         stored = ar.decode(bytes.fromhex(found[0]["h"]))
         return ar.to_geojson(stored, found[0]["radius_m"])
 
-    async def run_analysis(self, aid, w):
+    async def run_analysis(self, aid, session):
+        w = session.workspace["id"]
         record = await self.record(aid, w)
         aid = record["id"]
         if record["status"] == "done":
             return record
+        await self.mark_changed(session)
         try:
             result, area = await self.compute(parse_params(record["request"]))
             fields = _stored_fields(result, area)
@@ -695,7 +706,8 @@ class Default(WorkerEntrypoint):
         await self.execute(FINISH_SQL, aid, json.dumps(fields))
         return await self.record(aid, w)
 
-    async def create_batch(self, data, w):
+    async def create_batch(self, data, session):
+        w = session.workspace["id"]
         defaults = parse_params({**data, "lat": 0, "lon": 0, "label": ""})
         csv_text = data.get("csv")
         if not isinstance(csv_text, str):
@@ -704,6 +716,7 @@ class Default(WorkerEntrypoint):
         created = _now()
         label = str(data.get("label") or "").strip() or f"Batch {created[:10]}"
         batch_id = _new_id()
+        await self.mark_changed(session)
         rows = [
             {
                 "id": _new_id(),
@@ -849,7 +862,7 @@ class Default(WorkerEntrypoint):
 
     # -- detailed results --------------------------------------------------
 
-    async def request_details(self, records):
+    async def request_details(self, records, session):
         """Queue a detailed result for each finished record that has none.
 
         Records already queued, running or done are left alone, except a
@@ -871,6 +884,7 @@ class Default(WorkerEntrypoint):
             ):
                 wanted.append(record["id"])
         if wanted:
+            await self.mark_changed(session)
             await self.execute(DETAIL_QUEUED_SQL, json.dumps(wanted), _now())
             for i in range(0, len(wanted), QUEUE_SEND_LIMIT):
                 await self.env.DETAIL_QUEUE.sendBatch(

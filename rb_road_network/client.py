@@ -10,12 +10,20 @@ saved for the same Worker address. If there is none, the client asks the
 Worker for a new workspace and saves its key (see `KeyStore`).
 """
 
+import contextlib
 import json
 import os
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote
+
+try:  # POSIX
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 DEFAULT_URL = "http://localhost:8787"
 # One analysis is a single request; the Worker allows up to 60 s of CPU.
@@ -39,7 +47,11 @@ class KeyStore:
 
     A JSON file, readable only by its owner, in RB_CONFIG_DIR or the user's
     configuration directory. A key is the whole of the access to a
-    workspace, so it is kept like a password.
+    workspace, so it is kept like a password, and a lost key is a lost
+    workspace: every change to the file is made under a lock that other
+    commands wait for, and replaces the file in one step, so two commands
+    running at once cannot drop each other's key and a command that is
+    killed cannot leave half a file.
     """
 
     def __init__(self, path=None):
@@ -64,16 +76,63 @@ class KeyStore:
         key = self._read().get(base_url)
         return key if isinstance(key, str) and key else None
 
-    def put(self, base_url, key):
-        data = self._read()
-        data[base_url] = key
+    @contextlib.contextmanager
+    def _locked(self):
+        """Hold the store for one read-change-write, across processes.
+
+        The lock is on a file of its own beside the store, because the
+        store itself is replaced on every write. The system drops it if the
+        command dies, so it cannot be left behind.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Created private from the start, never world-readable in between.
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-            f.write("\n")
-        os.chmod(self.path, 0o600)
+        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            yield
+        finally:
+            os.close(fd)  # closing releases the lock
+
+    def _write(self, data):
+        # A new file, private from the start, moved over the old one whole.
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def put(self, base_url, key):
+        """Save `key` for a Worker address, in place of any saved one."""
+        with self._locked():
+            data = self._read()
+            data[base_url] = key
+            self._write(data)
+
+    def claim(self, base_url, key):
+        """Save `key` for a Worker address unless one is saved already.
+
+        Returns the key that is saved afterwards. When two commands start
+        on a new Worker at once, both end up using the workspace of
+        whichever saved its key first.
+        """
+        with self._locked():
+            data = self._read()
+            saved = data.get(base_url)
+            if isinstance(saved, str) and saved:
+                return saved
+            data[base_url] = key
+            self._write(data)
+            return key
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -129,11 +188,16 @@ class Client:
             if saved:
                 self._key, self.key_source = saved, "saved"
             else:
-                self.new_workspace_key()
+                self.new_workspace_key(replace=False)
         return self._key
 
-    def new_workspace_key(self):
-        """Have the Worker make a workspace, and save its key."""
+    def new_workspace_key(self, replace=True):
+        """Have the Worker make a workspace, and save its key.
+
+        With `replace` false, a key that another command saved for this
+        Worker in the meantime is kept and used instead: the workspace just
+        made is then left unused, and the Worker removes it in time.
+        """
         try:
             made = self._json("POST", "/api/workspace", workspace=False)
         except ApiError as exc:
@@ -141,9 +205,13 @@ class Client:
                 raise
             self._key, self.key_source = None, "none"
             return None
-        self._key, self.key_source = made["key"], "saved"
-        self.key_store.put(self.base_url, made["key"])
-        self.new_workspace = made
+        if replace:
+            self.key_store.put(self.base_url, made["key"])
+            kept = made["key"]
+        else:
+            kept = self.key_store.claim(self.base_url, made["key"])
+        self._key, self.key_source = kept, "saved"
+        self.new_workspace = made if kept == made["key"] else None
         return made
 
     def workspace(self):
