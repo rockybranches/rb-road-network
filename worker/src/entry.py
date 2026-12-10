@@ -113,7 +113,14 @@ SEEN_EVERY_S = 24 * 3600
 # of the sample data. One not seen for this long is removed (see `purge`).
 UNTOUCHED_DAYS = 30
 PURGE_LIMIT = 500  # workspaces per scheduled run
-ORPHAN_ROWS_LIMIT = 50000  # rows of removed workspaces deleted per table per run
+# Rows of removed workspaces are deleted a chunk at a time, so that no one
+# statement runs long. A run can remove PURGE_LIMIT workspaces of up to
+# ws.SEED_MAX_ROWS copies each; a run's passes cover twice that, so the
+# cleanup keeps up at the busiest and catches up after a run that stopped.
+# Counting the statements: 2 for the workspaces, then a count and at most
+# ORPHAN_PASSES deletes for each of the two tables.
+ORPHAN_CHUNK = 25000  # rows per DELETE
+ORPHAN_PASSES = 8  # DELETEs per table per run
 
 TILES_SQL = (
     "SELECT layer, tx, ty, hex(data) AS h FROM raster_tiles "
@@ -663,13 +670,19 @@ class Default(WorkerEntrypoint):
         # list above. If this run stops here, or one of these statements
         # fails, the next run finds whatever is left. A row that was never
         # given a workspace (see the migration) is not touched.
+        left_behind = (
+            "workspace_id IS NOT NULL AND workspace_id NOT IN (SELECT id FROM workspaces)"
+        )
         for table in ("analyses", "batches"):
-            await self.execute(
-                f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
-                "WHERE workspace_id IS NOT NULL "
-                "AND workspace_id NOT IN (SELECT id FROM workspaces) "
-                f"LIMIT {ORPHAN_ROWS_LIMIT})"
+            found = await self.rows(
+                f"SELECT json_object('n', count(*)) AS j FROM {table} WHERE {left_behind}"
             )
+            passes = min(-(-found[0]["n"] // ORPHAN_CHUNK), ORPHAN_PASSES)
+            for _ in range(passes):
+                await self.execute(
+                    f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
+                    f"WHERE {left_behind} LIMIT {ORPHAN_CHUNK})"
+                )
         return len(stale)
 
     async def scheduled(self, controller, env=None, ctx=None):

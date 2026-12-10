@@ -628,6 +628,37 @@ def test_a_cleanup_that_stops_halfway_is_finished_by_the_next(h, monkeypatch):
     ) == [(0,)]
 
 
+def test_the_cleanup_can_remove_all_the_copies_a_run_can_leave(entry):
+    """Otherwise copies of removed workspaces would pile up at the busiest."""
+    most_left_by_one_run = entry.PURGE_LIMIT * entry.ws.SEED_MAX_ROWS
+    assert entry.ORPHAN_CHUNK * entry.ORPHAN_PASSES >= 2 * most_left_by_one_run
+    # Within what a Worker on the free plan may ask of the database in one run.
+    assert 2 + 2 * (1 + entry.ORPHAN_PASSES) < 50
+
+
+def test_copies_are_removed_a_chunk_at_a_time_until_none_are_left(h, entry, monkeypatch):
+    _sample_data(h)
+    monkeypatch.setattr(entry, "ORPHAN_CHUNK", 3)
+    for n in range(10):
+        h.sql(
+            "INSERT INTO analyses (id, workspace_id, lat, lon, radius_m, tons_per_person, "
+            "min_km2, status, created_at) VALUES (?1, 'w-gone', 33, -84, 1000, 1, 1, "
+            "'pending', '2026-01-01T00:00:00+00:00')",
+            f"gone-{n}",
+        )
+    kept = h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'")
+    left = "SELECT count(*) FROM analyses WHERE workspace_id = 'w-gone'"
+    assert h.sql(left) == [(10,)]
+
+    monkeypatch.setattr(entry, "ORPHAN_PASSES", 2)  # a run that cannot finish
+    asyncio.run(h.worker.purge())
+    assert h.sql(left) == [(4,)]
+    monkeypatch.setattr(entry, "ORPHAN_PASSES", 4)  # and one that can
+    asyncio.run(h.worker.purge())
+    assert h.sql(left) == [(0,)]
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'") == kept
+
+
 def test_a_workspace_in_use_is_noted(h):
     h.call("GET", "/api/analyses")
     [(seen, changed)] = h.sql("SELECT last_seen_at, changed_at FROM workspaces WHERE id <> 'sample'")
