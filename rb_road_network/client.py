@@ -258,7 +258,15 @@ class Client:
         Worker in the meantime is kept and used instead: the workspace just
         made is then left unused, and the Worker removes it in time.
         """
-        self.key_store.check()
+        try:
+            self.key_store.check()
+        except ApiError:
+            # A Worker from before workspaces has no key to save, so it does
+            # not need the store. Its status says which kind it is.
+            if "workspace" in self.status():
+                raise
+            self._key, self.key_source = None, "none"
+            return None
         try:
             made = self._json("POST", "/api/workspace", workspace=False)
         except ApiError as exc:

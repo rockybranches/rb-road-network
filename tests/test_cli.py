@@ -98,7 +98,9 @@ class FakeWorker:
                 return 200, {"id": self.caller, "sample": False}
         match (method, parts):
             case ("GET", ["api", "status"]):
+                # As the real Worker: one with workspaces always says so.
                 return 200, {
+                    **({"workspace": None} if self.has_workspaces else {}),
                     "ok": True,
                     "active": {"roads": "osm-test", "counties": "tl-test"},
                     "raster_tiles": [{"dataset": "osm-test", "layer": "roads", "tiles": 1500}],
@@ -621,6 +623,20 @@ def test_a_store_that_cannot_be_written_stops_the_command_before_it_makes_a_work
         "-f", str(tmp_path / "b.tex"),
     )  # fmt: skip
     assert given.exit_code == 0, given.output
+
+
+def test_a_worker_from_before_workspaces_needs_no_store(worker, tmp_path, monkeypatch):
+    """It has no key to save, so a store that cannot be written is no
+    reason to stop."""
+    in_the_way = tmp_path / "a-file"
+    in_the_way.write_text("")
+    monkeypatch.setenv("RB_CONFIG_DIR", str(in_the_way / "config"))  # cannot be made
+    worker.has_workspaces = False
+    result = invoke(worker, "run", "--lat", "33", "--lon", "-84", "-f", str(tmp_path / "a.tex"))
+    assert result.exit_code == 0, result.output
+    assert all(_auth(r) is None for r in worker.requests)
+    shown = invoke(worker, "workspace")
+    assert shown.exit_code == 0 and "has no workspaces" in shown.output
 
 
 def test_a_directory_that_takes_no_new_file_stops_the_command_too(worker, tmp_path, config_dir, monkeypatch):
