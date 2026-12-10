@@ -524,8 +524,64 @@ def test_keys_are_kept_per_worker_address(config_dir):
     assert KeyStore().get("https://one.example") == "rbw_one"
     assert KeyStore().get("https://two.example") == "rbw_two"
     assert KeyStore().get("https://three.example") is None
+
+
+@pytest.mark.parametrize("damaged", ["not json", "[]", '"a string"', ""])
+def test_a_store_that_cannot_be_understood_is_never_overwritten(config_dir, damaged):
+    """Reading it as empty would let the next save replace it, and lose the
+    keys of every other Worker address with it."""
+    path = config_dir / "workspaces.json"
+    path.write_text(damaged)
+    store = KeyStore()
+    for use in (
+        lambda: store.get("https://one.example"),
+        lambda: store.put("https://one.example", "rbw_one"),
+        lambda: store.claim("https://one.example", "rbw_one"),
+    ):
+        with pytest.raises(ApiError, match="does not hold saved workspace keys"):
+            use()
+    assert path.read_text() == damaged
+
+
+def test_a_store_that_cannot_be_read_is_never_overwritten(config_dir, monkeypatch):
+    path = config_dir / "workspaces.json"
+    KeyStore().put("https://one.example", "rbw_one")
+    before = path.read_text()
+    real = type(path).read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, "Permission denied")
+        return real(self, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(type(path), "read_text", unreadable)
+        store = KeyStore()
+        for use in (
+            lambda: store.get("https://two.example"),
+            lambda: store.put("https://two.example", "rbw_two"),
+            lambda: store.claim("https://two.example", "rbw_two"),
+        ):
+            with pytest.raises(ApiError, match="could not read the saved workspace keys"):
+                use()
+    assert path.read_text() == before
+    assert KeyStore().get("https://one.example") == "rbw_one"
+
+
+def test_an_unreadable_store_stops_the_command_before_it_makes_a_workspace(worker, tmp_path, config_dir):
     (config_dir / "workspaces.json").write_text("not json")
-    assert KeyStore().get("https://one.example") is None
+    result = invoke(worker, "run", "--lat", "33", "--lon", "-84", "-f", str(tmp_path / "a.tex"))
+    assert result.exit_code == 1
+    assert "does not hold saved workspace keys" in result.output
+    assert worker.keys == {} and worker.analyses == {}
+    assert (config_dir / "workspaces.json").read_text() == "not json"
+    # A key given outright does not need the store.
+    worker.keys["rbw_given"] = "w-given"
+    given = invoke(
+        worker, "--workspace-key", "rbw_given", "run", "--lat", "33", "--lon", "-84",
+        "-f", str(tmp_path / "b.tex"),
+    )  # fmt: skip
+    assert given.exit_code == 0, given.output
 
 
 def test_commands_running_at_once_do_not_lose_each_others_keys(config_dir):

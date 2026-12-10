@@ -66,11 +66,32 @@ class KeyStore:
         self.path = Path(path)
 
     def _read(self):
+        """The saved keys. Only a store that is not there yet reads as empty.
+
+        One that is there but cannot be read, or does not hold what this
+        client wrote, stops the command: carrying on would replace it, and
+        with it the keys of every other Worker address.
+        """
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            text = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        except OSError as exc:
+            raise ApiError(
+                f"could not read the saved workspace keys in {self.path}: "
+                f"{exc.strerror or exc}. Nothing was changed."
+            ) from None
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise ApiError(
+                f"{self.path} does not hold saved workspace keys any more, so it was "
+                "left as it is. Mend it or move it aside, or give a key with "
+                f"--workspace-key or {KEY_ENV}."
+            )
+        return data
 
     def get(self, base_url):
         key = self._read().get(base_url)
