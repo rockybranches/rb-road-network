@@ -25,9 +25,9 @@
       "enabled": true
     }
   },
-	// The API has no login of its own. The workers.dev address is on only
-	// because Cloudflare Access protects this Worker (see "Deploying" in
-	// README.md); set this to false if Access is ever removed. Preview
+	// The API has no accounts: each browser or client gets a private
+	// workspace of its own (see "Workspaces" in README.md), so the Worker can
+	// be public. Cloudflare Access in front of it is optional. Preview
 	// addresses stay off.
 	"workers_dev": true,
 	"preview_urls": false,
@@ -39,6 +39,11 @@
 	// The search is CPU-bound; the 10 ms free-plan limit cannot run it.
 	"limits": {
 		"cpu_ms": 60000
+	},
+	// Once a day, remove workspaces that were opened but never used (see
+	// `purge` in src/entry.py). Nothing a user ran or built is ever removed.
+	"triggers": {
+		"crons": ["17 9 * * *"]
 	},
 	// Which loaded dataset versions the Worker reads. New data is loaded under
 	// a new label and switched here, so a reload never disturbs live queries.

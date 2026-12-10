@@ -54,6 +54,7 @@ export RB_API_URL=https://rb-road-network.<your-subdomain>.workers.dev
 rb-road-network status
 rb-road-network run --lat 33.732 --lon -84.4166 --name Atlanta
 rb-road-network batch --csv batch_inputs.csv
+rb-road-network workspace
 ```
 
 `run` prints the county table and saves three files, named after `--name`
@@ -89,6 +90,27 @@ sites again.
 
 Every run is stored by the Worker, and each command prints a link that opens
 it on the map page.
+
+### Workspaces
+
+What the Worker stores is private to a **workspace**; nobody else sees your
+analyses and batches, and you do not see theirs. There is no sign-in: a
+workspace is opened by its key.
+
+- The first command that stores or reads anything has the Worker start a
+  workspace and saves its key in `~/.config/rb-road-network/workspaces.json`
+  (or under `RB_CONFIG_DIR`), one key per Worker address. A new workspace
+  starts with a copy of the sample analyses.
+- `rb-road-network workspace` shows which workspace is in use;
+  `--show-key` prints its key and `--new` starts a fresh workspace.
+- The map page keeps its own workspace in the browser. To use that one
+  here, copy its key from the page ("Your workspace") and pass it with
+  `--workspace-key` or `RB_WORKSPACE_KEY`. To see the client's runs on the
+  map page instead, enter the client's key on the page under "Use another
+  key". The links the commands print open in a browser that uses the same
+  workspace.
+- Keep the key private, and keep a copy: whoever has it has the workspace,
+  and a lost key cannot be recovered.
 
 ### If the Worker is behind Cloudflare Access
 

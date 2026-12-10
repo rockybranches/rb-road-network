@@ -82,7 +82,9 @@
     </section>
 
     <section id="tab-saved" role="tabpanel" hidden>
-      <p class="hint">Every analysis run from this page is saved. Select one to show it.</p>
+      <p class="hint">Every analysis you run from this page is saved in your workspace, where
+        only you see it. A new workspace starts with a copy of the sample analyses, yours to
+        keep, change or delete. Select one to show it.</p>
       <ul id="saved-list" class="list"></ul>
     </section>
 
@@ -126,6 +128,33 @@
         </div>
       </div>
     </section>
+
+    <footer id="workspace">
+      <h2>Your workspace</h2>
+      <p class="muted">Workspace: <span id="workspace-id">not started yet</span></p>
+      <p id="workspace-sample" class="warning" hidden>You are editing the sample data. Every
+        new workspace starts with a copy of what is saved here.</p>
+      <p class="hint">Saved analyses and batches are private to your workspace, which this
+        browser remembers. To open the same workspace in another browser or in the
+        command-line client, use its key. Anyone who has the key has the workspace, so treat
+        it like a password.</p>
+      <div class="actions">
+        <button id="workspace-copy-key" type="button">Copy workspace key</button>
+        <button id="workspace-switch" type="button">Use another key</button>
+      </div>
+      <form id="workspace-form" hidden>
+        <label>Workspace key
+          <input name="key" type="password" autocomplete="off" spellcheck="false" required>
+        </label>
+        <p class="hint">This browser will switch to that workspace. Copy this workspace's key
+          first if you want to come back to it.</p>
+        <div class="actions">
+          <button type="submit" class="primary">Switch workspace</button>
+          <button id="workspace-cancel" type="button">Cancel</button>
+        </div>
+      </form>
+      <p id="workspace-error" class="error" role="alert" hidden></p>
+    </footer>
   </aside>
 
   <main id="map" aria-label="Map"></main>

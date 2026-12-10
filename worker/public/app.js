@@ -17,7 +17,27 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+// Saved analyses and batches are kept in a workspace that is private to
+// this browser. The Worker makes one, and sets its cookie, on the first
+// request that needs it. That first request is sent alone, so that two
+// requests starting together cannot each be given a workspace.
+let workspaceReady = null;
+
+function ensureWorkspace() {
+  if (!workspaceReady) {
+    workspaceReady = api("/api/workspace").then(showWorkspace, (error) => {
+      workspaceReady = null;
+      throw error;
+    });
+  }
+  return workspaceReady;
+}
+
+const needsWorkspace = (path) =>
+  path.startsWith("/api/analyses") || path.startsWith("/api/batches");
+
 async function api(path, { method = "GET", body } = {}) {
+  if (needsWorkspace(path)) await ensureWorkspace();
   const init = { method };
   if (body !== undefined) {
     init.body = JSON.stringify(body);
@@ -30,9 +50,26 @@ async function api(path, { method = "GET", body } = {}) {
   } catch {
     // Not JSON; fall through to the status check.
   }
-  if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const error = new Error((data && data.error) || `Request failed (${res.status})`);
+    error.status = res.status;
+    throw error;
+  }
   return data;
 }
+
+// A link to an analysis or batch opens only in the workspace that holds it.
+const notHere = (what) =>
+  `This ${what} is not in your workspace. Saved work is private to the workspace ` +
+  "it was made in; to open it here, use that workspace's key (see Your workspace, below).";
+
+const sampleTag = () => el("span", { className: "tag", title: "Copied from the sample data" }, "sample");
+
+// The id a link to a saved analysis or batch carries. A copy of a sample is
+// linked by the sample's id, which opens every visitor's own copy, so a
+// link to a sample can be passed on. Anything else is private to its
+// workspace, and its link opens only there.
+const linkId = (saved) => saved.sample_id || saved.id;
 
 function numberField(form, name, label) {
   const value = Number(form.elements[name].value.trim());
@@ -458,10 +495,13 @@ async function showAnalysis(record) {
     download: `${slug}.geojson`,
   });
   renderDetail(record, record.detail);
+  $("#copy-link").title = record.sample_id
+    ? "A link to this sample. It opens each visitor's own copy."
+    : "A link for you. It opens only in your workspace.";
   $("#result").hidden = false;
   showError($("#form-error"), "");
   selectTab("analyze");
-  if (location.hash !== `#a/${record.id}`) history.replaceState(null, "", `#a/${record.id}`);
+  if (location.hash !== `#a/${linkId(record)}`) history.replaceState(null, "", `#a/${linkId(record)}`);
 
   clearOverlay();
   setPin(result.start.lat, result.start.lon);
@@ -491,7 +531,7 @@ async function loadAnalysis(id) {
     await showAnalysis(record);
   } catch (error) {
     selectTab("analyze");
-    showError($("#form-error"), error.message);
+    showError($("#form-error"), error.status === 404 ? notHere("analysis") : error.message);
   }
 }
 
@@ -559,7 +599,7 @@ async function refreshSaved() {
         const button = el(
           "button",
           { type: "button" },
-          el("strong", {}, siteName(a.request)),
+          el("strong", {}, siteName(a.request), ...(a.sample_id ? [" ", sampleTag()] : [])),
           el(
             "small",
             {},
@@ -593,7 +633,7 @@ async function refreshBatches() {
         const button = el(
           "button",
           { type: "button" },
-          el("strong", {}, b.label),
+          el("strong", {}, b.label, ...(b.sample_id ? [" ", sampleTag()] : [])),
           el("small", {}, `${when(b.created_at)} · ${b.done} of ${b.sites} done${failed}`),
         );
         button.addEventListener("click", () => openBatch(b.id));
@@ -694,7 +734,7 @@ function showBatch(data) {
   $("#batch-index").hidden = true;
   $("#batch-view").hidden = false;
   selectTabQuietly("batches");
-  if (location.hash !== `#b/${batch.id}`) history.replaceState(null, "", `#b/${batch.id}`);
+  if (location.hash !== `#b/${linkId(batch)}`) history.replaceState(null, "", `#b/${linkId(batch)}`);
   renderBatch();
   drawBatchSites();
 }
@@ -713,7 +753,7 @@ async function openBatch(id) {
     showBatch(await api(`/api/batches/${id}`));
   } catch (error) {
     selectTab("batches");
-    showError($("#batch-error"), error.message);
+    showError($("#batch-error"), error.status === 404 ? notHere("batch") : error.message);
   }
 }
 
@@ -798,6 +838,60 @@ $("#batch-form").addEventListener("submit", async (event) => {
   }
 });
 
+// ---------------------------------------------------------- workspace
+
+function showWorkspace(workspace) {
+  $("#workspace-id").textContent = workspace
+    ? workspace.sample
+      ? "the sample data"
+      : workspace.id
+    : "not started yet";
+  $("#workspace-sample").hidden = !(workspace && workspace.sample);
+}
+
+$("#workspace-copy-key").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  showError($("#workspace-error"), "");
+  try {
+    await ensureWorkspace();
+    const { key } = await api("/api/workspace/key");
+    await navigator.clipboard.writeText(key);
+    button.textContent = "Copied. Keep it private";
+  } catch (error) {
+    showError($("#workspace-error"), `The key could not be copied: ${error.message}`);
+  }
+  setTimeout(() => (button.textContent = "Copy workspace key"), 2500);
+});
+
+$("#workspace-switch").addEventListener("click", () => {
+  $("#workspace-form").hidden = false;
+  $("#workspace-form").elements.key.focus();
+});
+
+$("#workspace-cancel").addEventListener("click", () => {
+  $("#workspace-form").reset();
+  $("#workspace-form").hidden = true;
+  showError($("#workspace-error"), "");
+});
+
+$("#workspace-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  showError($("#workspace-error"), "");
+  try {
+    await api("/api/workspace/switch", {
+      method: "POST",
+      body: { key: form.elements.key.value.trim() },
+    });
+  } catch (error) {
+    showError($("#workspace-error"), error.message);
+    return;
+  }
+  // Everything on screen belongs to the workspace just left: start afresh.
+  history.replaceState(null, "", location.pathname);
+  location.reload();
+});
+
 // -------------------------------------------------------------- start
 
 function followHash() {
@@ -813,6 +907,8 @@ api("/api/status")
   .then((status) => {
     $("#datasets").textContent =
       `Roads ${status.active.roads} · counties ${status.active.counties}`;
+    // Shown if this browser already has a workspace; looking makes none.
+    if (!workspaceReady) showWorkspace(status.workspace);
   })
   .catch(() => {
     $("#datasets").textContent = "The data service is not responding.";

@@ -2,12 +2,19 @@
 
 Standard library only. Every failure is raised as ApiError with a message
 meant to be shown to the person running the command.
+
+Stored analyses and batches belong to a workspace, which the Worker
+identifies by a key sent with each request. The key comes from, in order:
+the `workspace_key` argument, RB_WORKSPACE_KEY, or the key this client
+saved for the same Worker address. If there is none, the client asks the
+Worker for a new workspace and saves its key (see `KeyStore`).
 """
 
 import json
 import os
 import urllib.error
 import urllib.request
+from pathlib import Path
 from urllib.parse import quote
 
 DEFAULT_URL = "http://localhost:8787"
@@ -17,12 +24,56 @@ TIMEOUT_S = 120
 URL_ENV = "RB_API_URL"
 ACCESS_ID_ENV = "RB_ACCESS_CLIENT_ID"
 ACCESS_SECRET_ENV = "RB_ACCESS_CLIENT_SECRET"
+KEY_ENV = "RB_WORKSPACE_KEY"
+CONFIG_DIR_ENV = "RB_CONFIG_DIR"
 
 
 class ApiError(Exception):
     def __init__(self, message, status=None):
         super().__init__(message)
         self.status = status
+
+
+class KeyStore:
+    """Workspace keys this client was given, one per Worker address.
+
+    A JSON file, readable only by its owner, in RB_CONFIG_DIR or the user's
+    configuration directory. A key is the whole of the access to a
+    workspace, so it is kept like a password.
+    """
+
+    def __init__(self, path=None):
+        if path is None:
+            base = os.environ.get(CONFIG_DIR_ENV)
+            if base:
+                root = Path(base)
+            else:
+                root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+                root = root / "rb-road-network"
+            path = root / "workspaces.json"
+        self.path = Path(path)
+
+    def _read(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def get(self, base_url):
+        key = self._read().get(base_url)
+        return key if isinstance(key, str) and key else None
+
+    def put(self, base_url, key):
+        data = self._read()
+        data[base_url] = key
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Created private from the start, never world-readable in between.
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.chmod(self.path, 0o600)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -37,8 +88,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self, base_url=None, access_id=None, access_secret=None):
+    def __init__(
+        self,
+        base_url=None,
+        access_id=None,
+        access_secret=None,
+        workspace_key=None,
+        key_store=None,
+    ):
         self.base_url = (base_url or os.environ.get(URL_ENV) or DEFAULT_URL).rstrip("/")
+        self.key_store = key_store or KeyStore()
+        # A key given outright is used as it is and never saved.
+        self._key = workspace_key or os.environ.get(KEY_ENV) or None
+        self.key_source = "given" if self._key else None
+        # Set when this client had the Worker make a workspace.
+        self.new_workspace = None
         access_id = access_id or os.environ.get(ACCESS_ID_ENV)
         access_secret = access_secret or os.environ.get(ACCESS_SECRET_ENV)
         # Some Cloudflare settings reject Python's default user agent.
@@ -52,10 +116,48 @@ class Client:
     def page_url(self, fragment=""):
         return f"{self.base_url}/{fragment}"
 
+    # -- workspace -----------------------------------------------------------
+
+    def workspace_key(self):
+        """The key sent with requests, making a workspace if there is none.
+
+        None means the Worker has no workspaces (an older one): its routes
+        then need no key.
+        """
+        if self.key_source is None:
+            saved = self.key_store.get(self.base_url)
+            if saved:
+                self._key, self.key_source = saved, "saved"
+            else:
+                self.new_workspace_key()
+        return self._key
+
+    def new_workspace_key(self):
+        """Have the Worker make a workspace, and save its key."""
+        try:
+            made = self._json("POST", "/api/workspace", workspace=False)
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            self._key, self.key_source = None, "none"
+            return None
+        self._key, self.key_source = made["key"], "saved"
+        self.key_store.put(self.base_url, made["key"])
+        self.new_workspace = made
+        return made
+
+    def workspace(self):
+        """The workspace the key opens: its id, and whether it is the sample."""
+        return self._json("GET", "/api/workspace")
+
     # -- transport -----------------------------------------------------------
 
-    def _request(self, method, path, payload=None):
+    def _request(self, method, path, payload=None, workspace=True):
         headers = dict(self._headers)
+        if workspace:
+            key = self.workspace_key()
+            if key:
+                headers["authorization"] = f"Bearer {key}"
         data = None
         if payload is not None:
             data = json.dumps(payload).encode()
@@ -88,6 +190,16 @@ class Client:
                 "check the address.",
                 exc.code,
             )
+        if exc.code == 401 and self._key:
+            if self.key_source == "saved":
+                how = (
+                    f"the key saved in {self.key_store.path} is not known there any "
+                    "more. A workspace that was never used is removed after a month. "
+                    "Start a new one with: rb-road-network workspace --new"
+                )
+            else:
+                how = f"check the key given with --workspace-key or {KEY_ENV}."
+            return ApiError(f"{self.base_url} does not know this workspace key: {how}", 401)
         try:
             message = json.loads(body)["error"]
         except (ValueError, KeyError, TypeError):
@@ -96,8 +208,8 @@ class Client:
                 message += " (if this is behind Cloudflare Access, check the service token)"
         return ApiError(str(message), exc.code)
 
-    def _json(self, method, path, payload=None):
-        text = self._request(method, path, payload)
+    def _json(self, method, path, payload=None, workspace=True):
+        text = self._request(method, path, payload, workspace)
         try:
             return json.loads(text)
         except ValueError:
@@ -108,7 +220,8 @@ class Client:
     # -- API -----------------------------------------------------------------
 
     def status(self):
-        return self._json("GET", "/api/status")
+        # Needs no workspace, and so must not make one.
+        return self._json("GET", "/api/status", workspace=False)
 
     def create_analysis(self, params):
         return self._json("POST", "/api/analyses", params)

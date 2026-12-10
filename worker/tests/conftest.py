@@ -28,3 +28,23 @@ def read_legacy_table(name):
 @pytest.fixture
 def legacy_table():
     return read_legacy_table
+
+
+@pytest.fixture(scope="module")
+def entry():
+    """entry.py, imported against a stub of the Workers runtime."""
+    from harness import load_entry
+
+    module, restore = load_entry()
+    try:
+        yield module
+    finally:
+        restore()
+
+
+@pytest.fixture
+def h(entry):
+    """A Worker on fakes, and its first caller."""
+    from harness import Harness
+
+    return Harness(entry)

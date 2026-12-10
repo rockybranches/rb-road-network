@@ -1,0 +1,504 @@
+"""Workspaces in entry.py: each caller sees only its own rows, and a new
+workspace starts with a copy of the sample data.
+
+See harness.py for how the Worker is run without the Workers runtime.
+"""
+
+import asyncio
+import hashlib
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from harness import MIGRATIONS, ORIGIN, FakeD1, Harness, start
+
+SAMPLE_KEY = "owner-chosen-sample-key-0123456789abcdef"
+
+
+def _workspaces(h):
+    return h.sql("SELECT id FROM workspaces WHERE id <> 'sample' ORDER BY created_at, id")
+
+
+def _csv(*sites):
+    point = start()
+    lines = ["site,lat,lon"]
+    for site in sites:
+        lines.append(f"{site},{point['lat']},{point['lon']}")
+    return "\n".join(lines) + "\n"
+
+
+def _owner(h):
+    """A caller holding the sample workspace's key."""
+    h.env.SAMPLE_WORKSPACE_KEY = SAMPLE_KEY
+    owner = h.browser()
+    assert owner.call("POST", "/api/workspace/switch", {"key": SAMPLE_KEY}).status == 200
+    return owner
+
+
+def _sample_data(h):
+    """Put one analysis with a detailed result and one batch in the sample
+    workspace; returns (owner, analysis id, batch)."""
+    owner = _owner(h)
+    aid = owner.call("POST", "/api/analyses", {**start(), "label": "Sample site"}).json()["id"]
+    owner.call("POST", f"/api/analyses/{aid}/detail")
+    h.deliver()
+    batch = owner.call(
+        "POST", "/api/batches", {"csv": _csv("North", "South"), "radius_m": 2500, "label": "Sample batch"}
+    ).json()
+    owner.call("POST", f"/api/analyses/{batch['analyses'][0]['id']}/run")
+    return owner, aid, batch
+
+
+# -- getting a workspace -----------------------------------------------------
+
+
+def test_first_request_gives_the_browser_a_workspace(h):
+    first = h.call("GET", "/api/analyses")
+    assert first.status == 200
+    assert first.json() == {"analyses": []}
+    cookie = first.headers["set-cookie"].split("; ")
+    assert cookie[0].startswith("rb_workspace=rbw_")
+    assert {"Path=/", "HttpOnly", "SameSite=Lax", "Secure"} <= set(cookie)
+    assert first.headers["cache-control"] == "no-store"
+    assert len(_workspaces(h)) == 1
+
+    # It is the same workspace from then on, and the cookie is not sent again.
+    created = h.call("POST", "/api/analyses", start())
+    assert created.status == 201
+    assert "set-cookie" not in created.headers
+    assert created.json()["sample_id"] is None
+    assert len(h.call("GET", "/api/analyses").json()["analyses"]) == 1
+    assert len(_workspaces(h)) == 1
+
+
+def test_the_key_is_stored_only_as_its_hash(h):
+    h.call("GET", "/api/workspace")
+    key = h.cookie.split("=", 1)[1]
+    [(stored,)] = h.sql("SELECT key_hash FROM workspaces WHERE id <> 'sample'")
+    assert stored == hashlib.sha256(key.encode()).hexdigest()
+    assert key not in str(h.sql("SELECT * FROM workspaces"))
+
+
+def test_routes_without_stored_rows_make_no_workspace(h):
+    point = start()
+    assert h.call("GET", "/api/status").json()["workspace"] is None
+    query = f"lat={point['lat']}&lon={point['lon']}&radius_m=2500"
+    assert h.call("GET", f"/api/analysis?{query}").status == 200
+    assert h.call("GET", f"/api/analysis.tex?{query}").status == 200
+    # Nor does a path that is not a route, or a method no route takes.
+    assert h.call("GET", "/api/nothing-here").status == 404
+    assert h.call("GET", "/elsewhere").status == 404
+    assert h.call("PUT", "/api/analyses", {}).status == 404
+    assert h.cookie is None
+    assert _workspaces(h) == []
+
+    mine = h.call("GET", "/api/workspace").json()
+    assert mine["sample"] is False
+    assert h.call("GET", "/api/status").json()["workspace"] == mine
+
+
+def test_a_cookie_nobody_issued_gets_a_new_workspace(h):
+    made_up = "rbw_" + "0" * 64
+    resp = h.call("GET", "/api/analyses", headers={"cookie": f"rb_workspace={made_up}"})
+    assert resp.status == 200
+    # The browser is given a key of the Worker's choosing, not its own.
+    assert h.cookie != f"rb_workspace={made_up}"
+    assert len(_workspaces(h)) == 1
+
+
+def test_an_error_still_hands_over_the_new_workspace(h):
+    resp = h.call("GET", "/api/analyses/doesnotexist")
+    assert resp.status == 404
+    assert "set-cookie" in resp.headers
+    h.call("GET", "/api/analyses")
+    assert len(_workspaces(h)) == 1
+
+
+# -- isolation ---------------------------------------------------------------
+
+
+def test_one_workspace_cannot_reach_anothers_rows(h):
+    alice, bob = h, h.browser()
+    aid = alice.call("POST", "/api/analyses", {**start(), "label": "Alice's"}).json()["id"]
+    alice.call("POST", f"/api/analyses/{aid}/detail")
+    h.deliver()
+    batch = alice.call("POST", "/api/batches", {"csv": _csv("A", "B"), "radius_m": 2500}).json()
+    bid, row = batch["id"], batch["analyses"][0]["id"]
+
+    assert bob.call("GET", "/api/analyses").json() == {"analyses": []}
+    assert bob.call("GET", "/api/batches").json() == {"batches": []}
+    theirs = [
+        ("GET", f"/api/analyses/{aid}"),
+        ("GET", f"/api/analyses/{aid}/report.tex"),
+        ("GET", f"/api/analyses/{aid}/area.geojson"),
+        ("GET", f"/api/analyses/{aid}/detail"),
+        ("GET", f"/api/analyses/{aid}/detail.geojson"),
+        ("POST", f"/api/analyses/{aid}/detail"),
+        ("POST", f"/api/analyses/{row}/run"),
+        ("DELETE", f"/api/analyses/{aid}"),
+        ("DELETE", f"/api/analyses/{row}"),
+        ("GET", f"/api/batches/{bid}"),
+        ("GET", f"/api/batches/{bid}/summary.csv"),
+        ("POST", f"/api/batches/{bid}/detail"),
+        ("DELETE", f"/api/batches/{bid}"),
+    ]
+    for method, path in theirs:
+        resp = bob.call(method, path)
+        assert resp.status == 404, (method, path, resp.body)
+        assert resp.json() == {"error": "not found"}
+
+    # Nothing of Alice's changed.
+    assert alice.call("GET", f"/api/analyses/{aid}").json()["request"]["label"] == "Alice's"
+    assert alice.call("GET", f"/api/analyses/{aid}/detail.geojson").status == 200
+    rows = alice.call("GET", f"/api/batches/{bid}").json()["analyses"]
+    assert [r["status"] for r in rows] == ["pending", "pending"]
+    assert len(h.env.DETAILS.objects) == 1
+
+
+def test_each_workspace_lists_only_its_own(h):
+    alice, bob = h, h.browser()
+    alice.call("POST", "/api/analyses", {**start(), "label": "A1"})
+    bob.call("POST", "/api/analyses", {**start(), "label": "B1"})
+    bob.call("POST", "/api/analyses", {**start(), "label": "B2"})
+    bob.call("POST", "/api/batches", {"csv": _csv("X"), "label": "Bob's batch"})
+
+    def labels(who):
+        return sorted(a["request"]["label"] for a in who.call("GET", "/api/analyses").json()["analyses"])
+
+    assert labels(alice) == ["A1"]
+    assert labels(bob) == ["B1", "B2"]
+    assert alice.call("GET", "/api/batches").json()["batches"] == []
+    assert [b["label"] for b in bob.call("GET", "/api/batches").json()["batches"]] == ["Bob's batch"]
+
+
+def test_a_row_without_a_workspace_is_shown_to_nobody(h):
+    aid = h.call("POST", "/api/analyses", start()).json()["id"]
+    h.sql("UPDATE analyses SET workspace_id = NULL")
+    assert h.call("GET", "/api/analyses").json() == {"analyses": []}
+    assert h.call("GET", f"/api/analyses/{aid}").status == 404
+    assert h.browser().call("GET", f"/api/analyses/{aid}").status == 404
+
+
+# -- the sample data ---------------------------------------------------------
+
+
+def test_a_new_workspace_starts_with_a_copy_of_the_sample_data(h):
+    owner, sample_aid, sample_batch = _sample_data(h)
+    visitor = h.browser()
+
+    [copy] = visitor.call("GET", "/api/analyses").json()["analyses"]
+    assert copy["sample_id"] == sample_aid
+    assert copy["id"] != sample_aid
+    assert copy["request"]["label"] == "Sample site"
+    original = owner.call("GET", f"/api/analyses/{sample_aid}").json()
+    assert original["sample_id"] is None
+    assert copy["summary"] == original["summary"]
+    assert copy["created_at"] == original["created_at"]
+    # The detailed file is not copied; it can be built again in the copy.
+    assert original["detail"]["status"] == "done"
+    assert copy["detail"] is None
+
+    full = visitor.call("GET", f"/api/analyses/{copy['id']}").json()
+    assert full["result"] == original["result"]
+    assert visitor.call("GET", f"/api/analyses/{copy['id']}/report.tex").status == 200
+    mine = visitor.call("GET", f"/api/analyses/{copy['id']}/area.geojson")
+    assert mine.body == owner.call("GET", f"/api/analyses/{sample_aid}/area.geojson").body
+
+    [batch] = visitor.call("GET", "/api/batches").json()["batches"]
+    assert batch["sample_id"] == sample_batch["id"]
+    assert batch["id"] != sample_batch["id"]
+    assert (batch["label"], batch["sites"], batch["done"]) == ("Sample batch", 2, 1)
+    rows = visitor.call("GET", f"/api/batches/{batch['id']}").json()["analyses"]
+    assert [r["request"]["label"] for r in rows] == ["North", "South"]
+    assert [r["status"] for r in rows] == ["done", "pending"]
+    assert {r["batch_id"] for r in rows} == {batch["id"]}
+    # The copied batch is the visitor's to carry on with.
+    assert visitor.call("POST", f"/api/analyses/{rows[1]['id']}/run").json()["status"] == "done"
+    assert owner.call("GET", f"/api/batches/{sample_batch['id']}").json()["done"] == 1
+
+
+def test_a_sample_id_opens_the_callers_own_copy(h):
+    owner, sample_aid, sample_batch = _sample_data(h)
+    visitor = h.browser()
+    [copy] = visitor.call("GET", "/api/analyses").json()["analyses"]
+
+    by_sample_id = visitor.call("GET", f"/api/analyses/{sample_aid}").json()
+    assert by_sample_id["id"] == copy["id"]
+    assert visitor.call("GET", f"/api/analyses/{sample_aid}/area.geojson").status == 200
+    assert visitor.call("GET", f"/api/batches/{sample_batch['id']}").json()["id"] != sample_batch["id"]
+
+    # Even a delete through the sample's id removes only the copy.
+    deleted = visitor.call("DELETE", f"/api/analyses/{sample_aid}").json()
+    assert deleted == {"deleted": copy["id"]}
+    assert visitor.call("GET", f"/api/analyses/{sample_aid}").status == 404
+    assert owner.call("GET", f"/api/analyses/{sample_aid}").status == 200
+
+
+def test_changing_a_copy_changes_nobody_elses(h):
+    owner, sample_aid, sample_batch = _sample_data(h)
+    one, two = h.browser(), h.browser()
+    [copy_one] = one.call("GET", "/api/analyses").json()["analyses"]
+    [copy_two] = two.call("GET", "/api/analyses").json()["analyses"]
+    assert len({copy_one["id"], copy_two["id"], sample_aid}) == 3
+
+    [batch_one] = one.call("GET", "/api/batches").json()["batches"]
+    assert one.call("DELETE", f"/api/analyses/{copy_one['id']}").status == 200
+    assert one.call("DELETE", f"/api/batches/{batch_one['id']}").status == 200
+    assert one.call("GET", "/api/analyses").json() == {"analyses": []}
+    assert one.call("GET", "/api/batches").json() == {"batches": []}
+
+    assert len(two.call("GET", "/api/analyses").json()["analyses"]) == 1
+    assert len(two.call("GET", "/api/batches").json()["batches"]) == 1
+    assert owner.call("GET", f"/api/analyses/{sample_aid}").status == 200
+    assert owner.call("GET", f"/api/batches/{sample_batch['id']}").json()["sites"] == 2
+    # The sample's detailed file is still there, and still the owner's alone.
+    assert owner.call("GET", f"/api/analyses/{sample_aid}/detail.geojson").status == 200
+    assert two.call("GET", f"/api/analyses/{copy_two['id']}/detail.geojson").status == 409
+
+    # A later visitor still gets the full sample.
+    assert len(h.browser().call("GET", "/api/analyses").json()["analyses"]) == 1
+
+
+def test_a_copy_gets_its_own_detailed_result(h):
+    owner, sample_aid, _ = _sample_data(h)
+    visitor = h.browser()
+    [copy] = visitor.call("GET", "/api/analyses").json()["analyses"]
+    assert visitor.call("POST", f"/api/analyses/{copy['id']}/detail").status == 202
+    h.deliver()
+    assert visitor.call("GET", f"/api/analyses/{copy['id']}/detail.geojson").status == 200
+    assert sorted(h.env.DETAILS.objects) == sorted(
+        [f"details/{sample_aid}.geojson", f"details/{copy['id']}.geojson"]
+    )
+    visitor.call("DELETE", f"/api/analyses/{copy['id']}")
+    assert list(h.env.DETAILS.objects) == [f"details/{sample_aid}.geojson"]
+
+
+def test_the_sample_workspace_opens_only_with_its_secret(h):
+    owner, sample_aid, _ = _sample_data(h)
+    assert owner.call("GET", "/api/workspace").json()["sample"] is True
+
+    visitor = h.browser()
+    for guess in ("sample", "s" * 40, SAMPLE_KEY + "x"):
+        assert visitor.call("POST", "/api/workspace/switch", {"key": guess}).status == 400
+        denied = h.browser().call("GET", "/api/analyses", headers={"authorization": f"Bearer {guess}"})
+        assert denied.status == 401
+    assert visitor.call("DELETE", f"/api/analyses/{sample_aid}").status == 200  # its copy
+    assert owner.call("GET", f"/api/analyses/{sample_aid}").status == 200
+
+    # With the secret unset, or too short to be a key, nothing opens it.
+    for unusable in (None, "", "short"):
+        h.env.SAMPLE_WORKSPACE_KEY = unusable
+        assert owner.call("GET", "/api/workspace").json()["sample"] is False
+        assert h.browser().call(
+            "POST", "/api/workspace/switch", {"key": unusable or "sample"}
+        ).status == 400
+
+
+def test_what_the_owner_adds_to_the_sample_reaches_new_workspaces_only(h):
+    owner = _owner(h)
+    early = h.browser()
+    assert early.call("GET", "/api/analyses").json() == {"analyses": []}
+    owner.call("POST", "/api/analyses", {**start(), "label": "Added later"})
+    assert early.call("GET", "/api/analyses").json() == {"analyses": []}
+    [copy] = h.browser().call("GET", "/api/analyses").json()["analyses"]
+    assert copy["request"]["label"] == "Added later"
+
+
+def test_sample_copy_is_limited(h, entry, monkeypatch):
+    owner = _owner(h)
+    for n in range(3):
+        owner.call("POST", "/api/analyses", {**start(), "label": f"S{n}"})
+    owner.call("POST", "/api/batches", {"csv": _csv("A", "B", "C"), "label": "Too big"})
+    monkeypatch.setattr(entry.ws, "SEED_MAX_ROWS", 4)
+    visitor = h.browser()
+    assert len(visitor.call("GET", "/api/analyses").json()["analyses"]) == 3
+    assert visitor.call("GET", "/api/batches").json() == {"batches": []}
+
+
+# -- keys for other clients --------------------------------------------------
+
+
+def test_a_client_without_cookies_uses_a_bearer_key(h):
+    made = h.browser().call("POST", "/api/workspace")
+    assert made.status == 201
+    assert "set-cookie" not in made.headers
+    key = made.json()["key"]
+    auth = {"authorization": f"Bearer {key}"}
+
+    cli = h.browser()
+    created = cli.call("POST", "/api/analyses", start(), headers=auth)
+    assert created.status == 201
+    assert "set-cookie" not in created.headers
+    aid = created.json()["id"]
+    assert cli.call("GET", f"/api/analyses/{aid}", headers=auth).status == 200
+    assert cli.call("GET", "/api/workspace", headers=auth).json()["id"] == made.json()["id"]
+    assert cli.cookie is None
+
+    # Without the key it is somebody else's.
+    assert h.browser().call("GET", f"/api/analyses/{aid}").status == 404
+
+
+@pytest.mark.parametrize(
+    "header", ["Bearer rbw_" + "f" * 64, "Bearer nonsense", "Bearer", "Basic dXNlcjpwdw=="]
+)
+def test_an_unknown_bearer_key_is_refused_not_replaced(h, header):
+    resp = h.call("GET", "/api/analyses", headers={"authorization": header})
+    assert resp.status == 401
+    assert resp.json() == {"error": "unknown workspace key"}
+    assert "set-cookie" not in resp.headers
+    assert _workspaces(h) == []
+
+
+def test_a_bearer_key_wins_over_the_cookie(h):
+    h.call("POST", "/api/analyses", {**start(), "label": "browser's"})
+    key = h.browser().call("POST", "/api/workspace").json()["key"]
+    seen = h.call("GET", "/api/analyses", headers={"authorization": f"Bearer {key}"})
+    assert seen.json() == {"analyses": []}
+
+
+def test_a_browser_can_show_its_key_and_another_can_use_it(h):
+    laptop, phone = h, h.browser()
+    aid = laptop.call("POST", "/api/analyses", {**start(), "label": "On the laptop"}).json()["id"]
+    shown = laptop.call("GET", "/api/workspace/key").json()
+    assert f"rb_workspace={shown['key']}" == laptop.cookie
+
+    phone.call("POST", "/api/analyses", {**start(), "label": "On the phone"})
+    switched = phone.call("POST", "/api/workspace/switch", {"key": f"  {shown['key']}\n"})
+    assert switched.status == 200
+    assert switched.json()["id"] == shown["id"]
+    assert phone.cookie == laptop.cookie
+    assert phone.call("GET", f"/api/analyses/{aid}").json()["request"]["label"] == "On the laptop"
+
+    for bad in ({"key": "rbw_" + "0" * 64}, {"key": 7}, {}):
+        resp = h.browser().call("POST", "/api/workspace/switch", bad)
+        assert resp.status == 400
+        assert "set-cookie" not in resp.headers
+
+
+# -- requests from other sites -----------------------------------------------
+
+
+def test_a_change_sent_from_another_site_is_refused(h):
+    aid = h.call("POST", "/api/analyses", start()).json()["id"]
+    elsewhere = {"origin": "https://evil.example"}
+    for method, path, body in [
+        ("POST", "/api/analyses", start()),
+        ("DELETE", f"/api/analyses/{aid}", None),
+        ("POST", "/api/workspace/switch", {"key": "x" * 40}),
+        ("POST", "/api/workspace", None),
+    ]:
+        resp = h.call(method, path, body, headers=elsewhere)
+        assert resp.status == 403, (method, path)
+    assert len(h.call("GET", "/api/analyses").json()["analyses"]) == 1
+    assert len(_workspaces(h)) == 1
+
+    # The page itself sends its own origin.
+    assert h.call("POST", "/api/analyses", start(), headers={"origin": ORIGIN}).status == 201
+
+
+# -- housekeeping ------------------------------------------------------------
+
+
+def _days_ago(days):
+    then = datetime.now(timezone.utc) - timedelta(days=days)
+    return then.isoformat(timespec="seconds")
+
+
+def test_untouched_workspaces_are_removed_after_a_month(h):
+    _sample_data(h)
+    looked, used, recent = h.browser(), h.browser(), h.browser()
+    looked.call("GET", "/api/analyses")
+    recent.call("GET", "/api/analyses")
+    used.call("POST", "/api/analyses", {**start(), "label": "Mine"})
+    looked_id = looked.call("GET", "/api/workspace").json()["id"]
+    used_id = used.call("GET", "/api/workspace").json()["id"]
+    recent_id = recent.call("GET", "/api/workspace").json()["id"]
+    h.sql(
+        "UPDATE workspaces SET last_seen_at = ?1 WHERE id IN (?2, ?3, 'sample')",
+        _days_ago(45),
+        looked_id,
+        used_id,
+    )
+    before = h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'")
+
+    asyncio.run(h.worker.scheduled(None, None, None))
+
+    left = {row[0] for row in h.sql("SELECT id FROM workspaces")}
+    assert left == {"sample", used_id, recent_id}
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = ?1", looked_id) == [(0,)]
+    assert h.sql("SELECT count(*) FROM batches WHERE workspace_id = ?1", looked_id) == [(0,)]
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'") == before
+    # The one that was used keeps everything, however old.
+    assert len(used.call("GET", "/api/analyses").json()["analyses"]) == 2
+    assert len(recent.call("GET", "/api/analyses").json()["analyses"]) == 1
+
+    # The browser whose workspace went simply starts again from the sample.
+    again = looked.call("GET", "/api/analyses")
+    assert "set-cookie" in again.headers
+    assert [a["request"]["label"] for a in again.json()["analyses"]] == ["Sample site"]
+    assert looked.call("GET", "/api/workspace").json()["id"] != looked_id
+
+
+def test_a_workspace_in_use_is_noted_and_its_cookie_renewed(h):
+    h.call("GET", "/api/analyses")
+    [(seen, changed)] = h.sql("SELECT last_seen_at, changed_at FROM workspaces WHERE id <> 'sample'")
+    assert changed is None
+    h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id <> 'sample'", _days_ago(2))
+
+    resp = h.call("GET", "/api/analyses")
+    assert resp.headers["set-cookie"].split(";")[0] == h.cookie  # same key, fresh lifetime
+    [(seen_now,)] = h.sql("SELECT last_seen_at FROM workspaces WHERE id <> 'sample'")
+    assert seen_now >= seen
+    assert "set-cookie" not in h.call("GET", "/api/analyses").headers
+
+    # Looking changes nothing; running something marks the workspace as used.
+    assert h.sql("SELECT changed_at FROM workspaces WHERE id <> 'sample'") == [(None,)]
+    h.call("POST", "/api/analyses", start())
+    [(changed,)] = h.sql("SELECT changed_at FROM workspaces WHERE id <> 'sample'")
+    assert changed is not None
+    h.call("POST", "/api/analyses", start())
+    assert h.sql("SELECT changed_at FROM workspaces WHERE id <> 'sample'") == [(changed,)]
+
+
+# -- the migration -----------------------------------------------------------
+
+
+def test_rows_from_before_workspaces_become_the_sample_data(entry):
+    """Apply the migrations up to 0004, store rows the old way, then 0005."""
+    db = sqlite3.connect(":memory:")
+    scripts = sorted(MIGRATIONS.glob("*.sql"))
+    assert scripts[4].name == "0005_workspaces.sql"
+    for path in scripts[:4]:
+        db.executescript(path.read_text())
+    db.execute("INSERT INTO batches VALUES ('b-old', 'Old batch', '2026-11-12T10:00:00+00:00')")
+    db.executemany(
+        "INSERT INTO analyses (id, batch_id, seq, label, lat, lon, radius_m, tons_per_person, "
+        "min_km2, status, created_at) VALUES (?, ?, ?, ?, 33.7, -84.4, 75000, 4.5, 0, 'pending', ?)",
+        [
+            ("a-old", None, 0, "Shared before", "2026-11-11T09:00:00+00:00"),
+            ("r-old", "b-old", 0, "Old site", "2026-11-12T10:00:00+00:00"),
+        ],
+    )
+    for path in scripts[4:]:
+        db.executescript(path.read_text())
+    assert db.execute("SELECT DISTINCT workspace_id FROM analyses").fetchall() == [("sample",)]
+    assert db.execute("SELECT workspace_id FROM batches").fetchall() == [("sample",)]
+
+    # A Worker on that database gives each visitor a copy of the old rows...
+    h = Harness(entry)
+    fake = FakeD1.__new__(FakeD1)
+    fake.db = db
+    h.env.DB = fake
+    visitor, other = h.browser(), h.browser()
+    [copy] = visitor.call("GET", "/api/analyses").json()["analyses"]
+    assert (copy["request"]["label"], copy["sample_id"]) == ("Shared before", "a-old")
+    [batch] = visitor.call("GET", "/api/batches").json()["batches"]
+    assert (batch["label"], batch["sites"]) == ("Old batch", 1)
+    # ...old links still open, on the copy...
+    assert visitor.call("GET", "/api/analyses/a-old").json()["id"] == copy["id"]
+    # ...and nobody can delete the originals for everyone else any more.
+    assert visitor.call("DELETE", "/api/analyses/a-old").status == 200
+    assert visitor.call("DELETE", "/api/batches/b-old").status == 200
+    assert len(other.call("GET", "/api/analyses").json()["analyses"]) == 1
+    assert len(other.call("GET", "/api/batches").json()["batches"]) == 1
+    assert db.execute("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'").fetchone() == (2,)
