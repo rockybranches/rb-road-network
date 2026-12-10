@@ -64,14 +64,17 @@ def _ids():
     return lambda: f"new{next(counter)}"
 
 
+def _alone(aid):
+    return {"id": aid, "batch_id": None, "batch_created_at": None}
+
+
+def _row(aid, batch, made):
+    return {"id": aid, "batch_id": batch, "batch_created_at": made}
+
+
 def test_plan_seed_copies_everything_and_keeps_batches_together():
-    analyses = [
-        {"id": "a2", "batch_id": None},
-        {"id": "r1", "batch_id": "b1"},
-        {"id": "r2", "batch_id": "b1"},
-        {"id": "a1", "batch_id": None},
-    ]
-    batches, copies = ws.plan_seed(analyses, [{"id": "b1"}], _ids())
+    analyses = [_alone("a2"), _row("r1", "b1", "2026-11-12"), _row("r2", "b1", "2026-11-12"), _alone("a1")]
+    batches, copies = ws.plan_seed(analyses, _ids())
     assert [b["old"] for b in batches] == ["b1"]
     assert [c["old"] for c in copies] == ["a2", "a1", "r1", "r2"]
     assert [c["batch"] for c in copies] == [None, None, batches[0]["new"], batches[0]["new"]]
@@ -81,21 +84,31 @@ def test_plan_seed_copies_everything_and_keeps_batches_together():
 
 def test_plan_seed_stops_at_the_limit_without_splitting_a_batch():
     analyses = (
-        [{"id": f"a{i}", "batch_id": None} for i in range(3)]
-        + [{"id": f"big{i}", "batch_id": "big"} for i in range(4)]
-        + [{"id": f"small{i}", "batch_id": "small"} for i in range(2)]
+        [_alone(f"a{i}") for i in range(3)]
+        + [_row(f"small{i}", "small", "2026-11-01") for i in range(2)]
+        + [_row(f"big{i}", "big", "2026-11-20") for i in range(4)]
     )
-    batches, copies = ws.plan_seed(
-        analyses, [{"id": "big"}, {"id": "small"}], _ids(), max_rows=5
-    )
-    # The big batch does not fit after the three analyses; the small one does.
+    # Newest batch first: the big one does not fit after the three
+    # analyses, the older small one does.
+    batches, copies = ws.plan_seed(analyses, _ids(), max_rows=5)
     assert [b["old"] for b in batches] == ["small"]
     assert [c["old"] for c in copies] == ["a0", "a1", "a2", "small0", "small1"]
 
-    batches, copies = ws.plan_seed(analyses, [{"id": "big"}], _ids(), max_rows=2)
+    batches, copies = ws.plan_seed(analyses, _ids(), max_rows=2)
     assert batches == []
     assert [c["old"] for c in copies] == ["a0", "a1"]
 
+    batches, copies = ws.plan_seed(analyses, _ids(), max_rows=100)
+    assert [b["old"] for b in batches] == ["big", "small"]
+
+
+def test_plan_seed_leaves_out_rows_whose_batch_is_not_there():
+    """Rows read while their batch is being deleted: no batch, so no copy."""
+    analyses = [_alone("a1"), _row("r1", "going", None), _row("r2", "going", None)]
+    batches, copies = ws.plan_seed(analyses, _ids())
+    assert batches == []
+    assert [c["old"] for c in copies] == ["a1"]
+
 
 def test_plan_seed_with_no_sample_data():
-    assert ws.plan_seed([], [], _ids()) == ([], [])
+    assert ws.plan_seed([], _ids()) == ([], [])

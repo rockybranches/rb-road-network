@@ -99,7 +99,13 @@ workspace. When one tab switches to another key the others reload, and the
 Worker refuses any request from a page that is still showing the workspace
 the browser has left (the page names it in `X-RB-Workspace`; the answer is
 409 with `workspace_changed`), so nothing is saved into a workspace the page
-is not showing.
+is not showing. For a page, only two requests set the cookie: asking for the
+workspace (`GET /api/workspace`, which also renews it) and switching. The
+page sends those one at a time across all its tabs, so an answer that
+arrives late cannot put back a workspace the browser has left.
+
+A new workspace's copy of the sample data is taken so that a batch arrives
+whole or not at all, also while the sample's owner is adding or deleting one.
 
 ## Build the data
 

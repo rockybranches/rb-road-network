@@ -27,6 +27,8 @@ function el(tag, props = {}, ...children) {
 // would replace the cookie that the other tab had already saved work
 // under. The request is therefore made under a lock that all tabs of this
 // site share; the second tab waits, then finds the first one's cookie.
+// Switching workspace takes the same lock, and the Worker sets the cookie
+// for nothing else, so answers that set it always arrive one at a time.
 let workspaceReady = null;
 const WORKSPACE_LOCK = "rb-road-network-workspace";
 
@@ -49,10 +51,14 @@ function startAfresh() {
 
 if (workspaceNews) workspaceNews.onmessage = startAfresh;
 
+// Run one of the two requests that set the cookie (asking for the
+// workspace, switching to another) while no other tab is running one.
+const withWorkspaceLock = (request) =>
+  navigator.locks ? navigator.locks.request(WORKSPACE_LOCK, request) : request();
+
 function ensureWorkspace() {
   if (!workspaceReady) {
-    const ask = () => api("/api/workspace");
-    const asked = navigator.locks ? navigator.locks.request(WORKSPACE_LOCK, ask) : ask();
+    const asked = withWorkspaceLock(() => api("/api/workspace"));
     workspaceReady = asked.then(showWorkspace, (error) => {
       workspaceReady = null;
       throw error;
@@ -909,11 +915,11 @@ $("#workspace-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   showError($("#workspace-error"), "");
+  const key = form.elements.key.value.trim();
   try {
-    await api("/api/workspace/switch", {
-      method: "POST",
-      body: { key: form.elements.key.value.trim() },
-    });
+    await withWorkspaceLock(() =>
+      api("/api/workspace/switch", { method: "POST", body: { key } }),
+    );
   } catch (error) {
     showError($("#workspace-error"), error.message);
     return;

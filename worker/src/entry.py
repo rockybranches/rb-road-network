@@ -68,6 +68,13 @@ Workspaces
   and a request that names a workspace other than the caller's is refused
   with 409 and `workspace_changed`, before it reads or stores anything.
 
+  For the same reason the page's cookie is set in only two places, which
+  the page calls one at a time under a lock shared by its tabs:
+  GET /api/workspace (which makes a workspace if need be, and renews the
+  cookie) and POST /api/workspace/switch. No other answer to a page that
+  names its workspace sets the cookie, so none can arrive late and undo a
+  switch.
+
   The first three routes above read no stored rows and need no workspace.
   `scheduled` removes workspaces that never did anything (see `purge`).
 """
@@ -193,11 +200,29 @@ DETAIL_FINISH_SQL = (
 # A new workspace's copy of the sample rows: ?1 is the new workspace and ?2
 # a JSON array naming each copy (see workspace.plan_seed). The detailed
 # result is not copied; it can be built again in the copy.
+#
+# The sample can change while it is being copied (its owner makes or
+# deletes a batch). Each statement here sees it whole at one moment, and
+# together they keep a copied batch whole: the plan is read in one
+# statement, the rows are copied before their batches, a batch is copied
+# only if its rows were, and rows whose batch was not copied are removed.
+SAMPLE_PLAN_SQL = (
+    "SELECT json_object('id', a.id, 'batch_id', a.batch_id, "
+    "'batch_created_at', b.created_at) AS j FROM analyses a "
+    "LEFT JOIN batches b ON b.id = a.batch_id AND b.workspace_id = a.workspace_id "
+    "WHERE a.workspace_id = ?1 ORDER BY a.created_at DESC, a.id"
+)
 COPY_BATCHES_SQL = (
     "INSERT INTO batches (id, workspace_id, sample_id, label, created_at) "
     "SELECT v->>'new', ?1, s.id, s.label, s.created_at "
     "FROM (SELECT value AS v FROM json_each(?2)) "
-    f"JOIN batches s ON s.id = v->>'old' AND s.workspace_id = '{ws.SAMPLE_ID}'"
+    f"JOIN batches s ON s.id = v->>'old' AND s.workspace_id = '{ws.SAMPLE_ID}' "
+    "WHERE EXISTS (SELECT 1 FROM analyses c "
+    "WHERE c.workspace_id = ?1 AND c.batch_id = v->>'new')"
+)
+DROP_ROWS_WITHOUT_BATCH_SQL = (
+    "DELETE FROM analyses WHERE workspace_id = ?1 AND batch_id IS NOT NULL "
+    "AND batch_id NOT IN (SELECT id FROM batches WHERE workspace_id = ?1)"
 )
 COPY_ANALYSES_SQL = (
     "INSERT INTO analyses (id, workspace_id, sample_id, batch_id, seq, label, lat, "
@@ -262,6 +287,7 @@ class Session:
         self.request = request
         self.workspace = None  # the workspaces row, as a dict
         self.key = None  # the key the caller holds for it
+        self.by_cookie = False  # whether that key came in the cookie
         self.cookie = None  # Set-Cookie value to answer with, if any
 
     def header(self, name):
@@ -391,12 +417,23 @@ class Default(WorkerEntrypoint):
             ["batches"],
         ):
             raise NotFound
-        w = (await self.enter(session))["id"]
+        #
+        # A page that names the workspace it is showing must be in it. If
+        # its cookie opens another, or none any more, it is sent back to
+        # start afresh rather than quietly given a new workspace here.
         showing = session.header("x-rb-workspace")
-        if showing and showing != w:
+        found = await self.enter(session, create=not showing)
+        if found is None or (showing and showing != found["id"]):
             raise WorkspaceChanged
+        w = found["id"]
         match (method, parts):
             case ("GET", ["workspace"]):
+                if session.by_cookie:
+                    # The one place the cookie is renewed before it expires.
+                    # The page asks this under the lock it also switches
+                    # workspace under, so a renewal that arrives late cannot
+                    # put back a workspace the browser has since left.
+                    self.give_cookie(session, session.key)
                 return _json(_public(session.workspace))
             case ("GET", ["workspace", "key"]):
                 return _json({**_public(session.workspace), "key": session.key})
@@ -498,21 +535,13 @@ class Default(WorkerEntrypoint):
             ws.key_hash(key),
             now,
         )
-        analyses = await self.rows(
-            "SELECT json_object('id', id, 'batch_id', batch_id) AS j FROM analyses "
-            "WHERE workspace_id = ?1 ORDER BY created_at DESC, id",
-            ws.SAMPLE_ID,
-        )
-        batches = await self.rows(
-            "SELECT json_object('id', id) AS j FROM batches "
-            "WHERE workspace_id = ?1 ORDER BY created_at DESC, id",
-            ws.SAMPLE_ID,
-        )
-        batch_copies, copies = ws.plan_seed(analyses, batches, _new_id)
-        if batch_copies:
-            await self.execute(COPY_BATCHES_SQL, wid, json.dumps(batch_copies))
+        analyses = await self.rows(SAMPLE_PLAN_SQL, ws.SAMPLE_ID)
+        batch_copies, copies = ws.plan_seed(analyses, _new_id)
         if copies:
             await self.execute(COPY_ANALYSES_SQL, wid, json.dumps(copies))
+        if batch_copies:
+            await self.execute(COPY_BATCHES_SQL, wid, json.dumps(batch_copies))
+            await self.execute(DROP_ROWS_WITHOUT_BATCH_SQL, wid)
         return {"id": wid, "created_at": now, "last_seen_at": now, "changed_at": None}
 
     async def enter(self, session, create=True):
@@ -549,8 +578,6 @@ class Default(WorkerEntrypoint):
             still = await self.rows(WORKSPACE + "WHERE id = ?1", found["id"])
             if still:
                 found = still[0]
-                if bearer is None:
-                    self.give_cookie(session, key)  # renew it before it expires
             elif bearer is not None:
                 raise Refused("unknown workspace key", 401)
             elif not create:
@@ -560,6 +587,7 @@ class Default(WorkerEntrypoint):
                 found = await self.create_workspace(key)
                 self.give_cookie(session, key)
         session.workspace, session.key = found, key
+        session.by_cookie = bearer is None
         return found
 
     def give_cookie(self, session, key):

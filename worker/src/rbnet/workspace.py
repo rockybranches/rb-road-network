@@ -112,31 +112,38 @@ def same_origin(url, origin):
     return (here.scheme, here.netloc) == (there.scheme, there.netloc)
 
 
-def plan_seed(analyses, batches, new_id, max_rows=None):
+def plan_seed(analyses, new_id, max_rows=None):
     """Choose the sample rows a new workspace gets, and name their copies.
 
-    `analyses` are the sample workspace's rows as {'id', 'batch_id'}, newest
-    first; `batches` its batches as {'id'}, newest first. Returns
-    (batch_copies, analysis_copies): lists of {'old', 'new'} and
-    {'old', 'new', 'batch'}, where 'batch' is the copy's batch id or None.
+    `analyses` are the sample workspace's rows, read in one statement, as
+    {'id', 'batch_id', 'batch_created_at'}, newest first; 'batch_created_at'
+    is the creation time of the row's batch, or None if it has no batch or
+    its batch is not there. Returns (batch_copies, analysis_copies): lists
+    of {'old', 'new'} and {'old', 'new', 'batch'}, where 'batch' is the
+    copy's batch id or None.
 
     A batch is copied whole or not at all, so no copy is a batch with sites
-    missing.
+    missing. The batches are taken from the rows themselves, not read
+    separately: a batch being made or deleted at this moment is either here
+    with all its rows or not here.
     """
     if max_rows is None:
         max_rows = SEED_MAX_ROWS
     alone = [a for a in analyses if a["batch_id"] is None][:max_rows]
     copies = [{"old": a["id"], "new": new_id(), "batch": None} for a in alone]
     by_batch = {}
+    made = {}
     for a in analyses:
-        if a["batch_id"] is not None:
+        if a["batch_id"] is not None and a["batch_created_at"] is not None:
             by_batch.setdefault(a["batch_id"], []).append(a)
+            made[a["batch_id"]] = a["batch_created_at"]
+    newest_first = sorted(sorted(made), key=lambda bid: made[bid], reverse=True)
     batch_copies = []
-    for b in batches:
-        rows = by_batch.get(b["id"], [])
+    for bid in newest_first:
+        rows = by_batch[bid]
         if len(copies) + len(rows) > max_rows:
             continue
-        copy = {"old": b["id"], "new": new_id()}
+        copy = {"old": bid, "new": new_id()}
         batch_copies.append(copy)
         copies.extend(
             {"old": a["id"], "new": new_id(), "batch": copy["new"]} for a in rows

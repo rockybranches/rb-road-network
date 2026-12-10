@@ -304,6 +304,76 @@ def test_what_the_owner_adds_to_the_sample_reaches_new_workspaces_only(h):
     assert copy["request"]["label"] == "Added later"
 
 
+def _while_copying(h, monkeypatch, before, change):
+    """Run `change` on the sample data just before the statement of a new
+    workspace's copy that starts with `before`."""
+    real = h.worker.execute
+    done = []
+
+    async def execute(sql, *args):
+        if sql.startswith(before) and not done:
+            done.append(True)
+            change()
+        await real(sql, *args)
+
+    monkeypatch.setattr(h.worker, "execute", execute)
+    return done
+
+
+def _no_part_copies(h, visitor):
+    """The visitor has no empty batch and no row without its batch."""
+    wid = visitor.call("GET", "/api/workspace").json()["id"]
+    for batch in visitor.call("GET", "/api/batches").json()["batches"]:
+        assert batch["sites"] > 0, batch
+    assert h.sql(
+        "SELECT count(*) FROM analyses WHERE workspace_id = ?1 AND batch_id IS NOT NULL "
+        "AND batch_id NOT IN (SELECT id FROM batches WHERE workspace_id = ?1)",
+        wid,
+    ) == [(0,)]
+
+
+def test_a_batch_being_made_in_the_sample_is_copied_whole_or_not_at_all(h):
+    """Its owner has stored the batch but not yet its sites."""
+    _, _, sample_batch = _sample_data(h)
+    h.sql(
+        "INSERT INTO batches (id, workspace_id, label, created_at) "
+        "VALUES ('half-made', 'sample', 'Half made', '2026-12-10T00:00:00+00:00')"
+    )
+    visitor = h.browser()
+    batches = visitor.call("GET", "/api/batches").json()["batches"]
+    assert [b["label"] for b in batches] == ["Sample batch"]
+    _no_part_copies(h, visitor)
+
+
+def test_a_sample_batch_deleted_before_its_rows_are_copied_is_left_out(h, monkeypatch):
+    _, _, sample_batch = _sample_data(h)
+
+    def owner_deletes_the_rows():  # the first half of deleting a batch
+        h.sql("DELETE FROM analyses WHERE batch_id = ?1", sample_batch["id"])
+
+    done = _while_copying(h, monkeypatch, "INSERT INTO analyses (id, workspace_id, sample_id", owner_deletes_the_rows)
+    visitor = h.browser()
+    assert visitor.call("GET", "/api/batches").json() == {"batches": []}
+    assert done
+    assert len(visitor.call("GET", "/api/analyses").json()["analyses"]) == 1
+    _no_part_copies(h, visitor)
+
+
+def test_a_sample_batch_deleted_after_its_rows_are_copied_is_left_out(h, monkeypatch):
+    _, _, sample_batch = _sample_data(h)
+
+    def owner_deletes_the_batch():
+        h.sql("DELETE FROM analyses WHERE batch_id = ?1", sample_batch["id"])
+        h.sql("DELETE FROM batches WHERE id = ?1", sample_batch["id"])
+
+    done = _while_copying(h, monkeypatch, "INSERT INTO batches (id, workspace_id, sample_id", owner_deletes_the_batch)
+    visitor = h.browser()
+    assert visitor.call("GET", "/api/batches").json() == {"batches": []}
+    assert done
+    assert len(visitor.call("GET", "/api/analyses").json()["analyses"]) == 1
+    _no_part_copies(h, visitor)
+
+
 def test_sample_copy_is_limited(h, entry, monkeypatch):
     owner = _owner(h)
     for n in range(3):
@@ -490,17 +560,14 @@ def test_untouched_workspaces_are_removed_after_a_month(h):
     assert looked.call("GET", "/api/workspace").json()["id"] != looked_id
 
 
-def test_a_workspace_in_use_is_noted_and_its_cookie_renewed(h):
+def test_a_workspace_in_use_is_noted(h):
     h.call("GET", "/api/analyses")
     [(seen, changed)] = h.sql("SELECT last_seen_at, changed_at FROM workspaces WHERE id <> 'sample'")
     assert changed is None
     h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id <> 'sample'", _days_ago(2))
-
-    resp = h.call("GET", "/api/analyses")
-    assert resp.headers["set-cookie"].split(";")[0] == h.cookie  # same key, fresh lifetime
+    h.call("GET", "/api/analyses")
     [(seen_now,)] = h.sql("SELECT last_seen_at FROM workspaces WHERE id <> 'sample'")
     assert seen_now >= seen
-    assert "set-cookie" not in h.call("GET", "/api/analyses").headers
 
     # Looking changes nothing; running something marks the workspace as used.
     assert h.sql("SELECT changed_at FROM workspaces WHERE id <> 'sample'") == [(None,)]
@@ -509,6 +576,55 @@ def test_a_workspace_in_use_is_noted_and_its_cookie_renewed(h):
     assert changed is not None
     h.call("POST", "/api/analyses", start())
     assert h.sql("SELECT changed_at FROM workspaces WHERE id <> 'sample'") == [(changed,)]
+
+
+def test_the_cookie_is_set_only_where_the_page_asks_one_request_at_a_time(h):
+    """Any answer that sets the cookie can arrive late and put back a
+    workspace the browser has since left. So for a page, only asking for
+    its workspace and switching set it, and the page does those under one
+    lock; nothing else does, however long ago the cookie was issued."""
+    h.call("GET", "/api/workspace")
+    key = h.cookie
+    mine = {"x-rb-workspace": h.call("GET", "/api/workspace").json()["id"]}
+    aid = h.call("POST", "/api/analyses", start(), headers=mine).json()["id"]
+    h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id <> 'sample'", _days_ago(20))
+    for method, path, body in [
+        ("GET", "/api/status", None),
+        ("GET", "/api/analyses", None),
+        ("GET", f"/api/analyses/{aid}", None),
+        ("POST", "/api/analyses", start()),
+        ("GET", "/api/batches", None),
+        ("GET", "/api/workspace/key", None),
+        ("DELETE", f"/api/analyses/{aid}", None),
+    ]:
+        resp = h.call(method, path, body, headers=mine)
+        assert resp.status in (200, 201), (method, path, resp.body)
+        assert "set-cookie" not in resp.headers, (method, path)
+
+    # Asking for the workspace renews the cookie: same key, fresh lifetime.
+    renewed = h.call("GET", "/api/workspace", headers=mine)
+    assert renewed.headers["set-cookie"].split(";")[0] == key
+    assert "Max-Age=34560000" in renewed.headers["set-cookie"]
+    # A bearer key has no cookie to renew.
+    made = h.browser().call("POST", "/api/workspace").json()
+    resp = h.browser().call("GET", "/api/workspace", headers={"authorization": f"Bearer {made['key']}"})
+    assert "set-cookie" not in resp.headers
+
+
+def test_a_page_whose_cookie_no_longer_opens_anything_is_sent_back_to_start(h):
+    """It is not quietly given a new workspace on whatever request it was
+    making; it reloads and asks for one in the ordinary way."""
+    h.call("GET", "/api/workspace")
+    mine = {"x-rb-workspace": h.call("GET", "/api/workspace").json()["id"]}
+    h.sql("DELETE FROM workspaces WHERE id <> 'sample'")
+    for cookie in (h.cookie, None):
+        tab = h.browser()
+        tab.cookie = cookie
+        resp = tab.call("POST", "/api/analyses", start(), headers=mine)
+        assert resp.status == 409 and resp.json()["workspace_changed"] is True
+        assert "set-cookie" not in resp.headers
+    assert _workspaces(h) == []
+    assert h.sql("SELECT count(*) FROM analyses") == [(0,)]
 
 
 def test_a_request_that_changes_nothing_does_not_count_as_use(h):
