@@ -113,6 +113,7 @@ SEEN_EVERY_S = 24 * 3600
 # of the sample data. One not seen for this long is removed (see `purge`).
 UNTOUCHED_DAYS = 30
 PURGE_LIMIT = 500  # workspaces per scheduled run
+ORPHAN_ROWS_LIMIT = 50000  # rows of removed workspaces deleted per table per run
 
 TILES_SQL = (
     "SELECT layer, tx, ty, hex(data) AS h FROM raster_tiles "
@@ -658,11 +659,16 @@ class Default(WorkerEntrypoint):
             ws.SAMPLE_ID,
             ids,
         )
+        # The copies are found by their workspace being gone, not from the
+        # list above. If this run stops here, or one of these statements
+        # fails, the next run finds whatever is left. A row that was never
+        # given a workspace (see the migration) is not touched.
         for table in ("analyses", "batches"):
             await self.execute(
-                f"DELETE FROM {table} WHERE workspace_id IN (SELECT value FROM json_each(?1)) "
-                "AND workspace_id NOT IN (SELECT id FROM workspaces)",
-                ids,
+                f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
+                "WHERE workspace_id IS NOT NULL "
+                "AND workspace_id NOT IN (SELECT id FROM workspaces) "
+                f"LIMIT {ORPHAN_ROWS_LIMIT})"
             )
         return len(stale)
 
@@ -680,7 +686,8 @@ class Default(WorkerEntrypoint):
         return [json.loads(r.j) for r in res.results]
 
     async def execute(self, sql, *args):
-        await self.env.DB.prepare(sql).bind(*args).run()
+        stmt = self.env.DB.prepare(sql)
+        await (stmt.bind(*args) if args else stmt).run()
 
     async def body(self, request):
         text = await request.text()

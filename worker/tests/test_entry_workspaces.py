@@ -587,6 +587,47 @@ def test_untouched_workspaces_are_removed_after_a_month(h):
     assert labels == ["Sample site"]
 
 
+def test_a_cleanup_that_stops_halfway_is_finished_by_the_next(h, monkeypatch):
+    """The workspace row is removed first. If the run stops before its
+    copies are, they must not be left behind for good."""
+    _sample_data(h)
+    looked = h.browser()
+    looked.call("GET", "/api/analyses")
+    looked_id = looked.call("GET", "/api/workspace").json()["id"]
+    used = h.browser()
+    used.call("POST", "/api/analyses", {**start(), "label": "Mine"})
+    h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id = ?2", _days_ago(45), looked_id)
+    h.sql("UPDATE analyses SET workspace_id = NULL WHERE label = 'Mine'")  # stored before workspaces
+    kept = h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'")
+
+    real = h.worker.execute
+
+    async def stops(sql, *args):
+        if sql.startswith("DELETE FROM analyses"):
+            raise RuntimeError("the Worker stopped")
+        await real(sql, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(h.worker, "execute", stops)
+        with pytest.raises(RuntimeError):
+            asyncio.run(h.worker.purge())
+    assert h.sql("SELECT count(*) FROM workspaces WHERE id = ?1", looked_id) == [(0,)]
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = ?1", looked_id) != [(0,)]
+    assert h.sql("SELECT count(*) FROM batches WHERE workspace_id = ?1", looked_id) != [(0,)]
+
+    asyncio.run(h.worker.purge())
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = ?1", looked_id) == [(0,)]
+    assert h.sql("SELECT count(*) FROM batches WHERE workspace_id = ?1", looked_id) == [(0,)]
+    # Nothing else went with them: not the sample data, and not a row from
+    # before workspaces that was never given one.
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'") == kept
+    assert h.sql("SELECT count(*) FROM analyses WHERE label = 'Mine'") == [(1,)]
+    assert h.sql(
+        "SELECT count(*) FROM analyses WHERE workspace_id IS NOT NULL "
+        "AND workspace_id NOT IN (SELECT id FROM workspaces)"
+    ) == [(0,)]
+
+
 def test_a_workspace_in_use_is_noted(h):
     h.call("GET", "/api/analyses")
     [(seen, changed)] = h.sql("SELECT last_seen_at, changed_at FROM workspaces WHERE id <> 'sample'")
