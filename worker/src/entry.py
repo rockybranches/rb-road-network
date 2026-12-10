@@ -519,8 +519,23 @@ class Default(WorkerEntrypoint):
             await self.execute(
                 "UPDATE workspaces SET last_seen_at = ?2 WHERE id = ?1", found["id"], _now()
             )
-            if bearer is None:
-                self.give_cookie(session, key)  # renew it before it expires
+            # `purge` removes only workspaces not seen for a month, so one
+            # it could remove always comes through here, and may have gone
+            # between the lookup and the line above. Look again: a row that
+            # is still there now carries today's date and is safe from it.
+            still = await self.rows(WORKSPACE + "WHERE id = ?1", found["id"])
+            if still:
+                found = still[0]
+                if bearer is None:
+                    self.give_cookie(session, key)  # renew it before it expires
+            elif bearer is not None:
+                raise Refused("unknown workspace key", 401)
+            elif not create:
+                return None
+            else:
+                key = ws.new_key()
+                found = await self.create_workspace(key)
+                self.give_cookie(session, key)
         session.workspace, session.key = found, key
         return found
 

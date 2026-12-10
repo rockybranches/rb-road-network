@@ -21,11 +21,20 @@ function el(tag, props = {}, ...children) {
 // this browser. The Worker makes one, and sets its cookie, on the first
 // request that needs it. That first request is sent alone, so that two
 // requests starting together cannot each be given a workspace.
+//
+// The cookie is shared by every tab, so the same holds between tabs: two
+// opened together would each be given a workspace, and the later answer
+// would replace the cookie that the other tab had already saved work
+// under. The request is therefore made under a lock that all tabs of this
+// site share; the second tab waits, then finds the first one's cookie.
 let workspaceReady = null;
+const WORKSPACE_LOCK = "rb-road-network-workspace";
 
 function ensureWorkspace() {
   if (!workspaceReady) {
-    workspaceReady = api("/api/workspace").then(showWorkspace, (error) => {
+    const ask = () => api("/api/workspace");
+    const asked = navigator.locks ? navigator.locks.request(WORKSPACE_LOCK, ask) : ask();
+    workspaceReady = asked.then(showWorkspace, (error) => {
       workspaceReady = null;
       throw error;
     });

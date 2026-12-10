@@ -522,6 +522,75 @@ def test_each_real_change_counts_as_use(h, change):
     assert changed is not None
 
 
+def _purge_just_before_the_touch(h, monkeypatch):
+    """Make the cleanup run in the gap between a request finding its
+    workspace and noting that it was seen."""
+    real = h.worker.execute
+    state = {"purged": False}
+
+    async def execute(sql, *args):
+        if sql.startswith("UPDATE workspaces SET last_seen_at") and not state["purged"]:
+            state["purged"] = True
+            await h.worker.purge()
+        await real(sql, *args)
+
+    monkeypatch.setattr(h.worker, "execute", execute)
+    return state
+
+
+def test_a_browser_whose_workspace_is_removed_mid_request_starts_afresh(h, monkeypatch):
+    _sample_data(h)
+    h.call("GET", "/api/analyses")
+    old_cookie = h.cookie
+    old_id = h.call("GET", "/api/workspace").json()["id"]
+    h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id = ?2", _days_ago(45), old_id)
+    state = _purge_just_before_the_touch(h, monkeypatch)
+
+    created = h.call("POST", "/api/analyses", {**start(), "label": "After a long break"})
+    assert state["purged"]
+    assert created.status == 201
+    assert h.sql("SELECT count(*) FROM workspaces WHERE id = ?1", old_id) == [(0,)]
+    # The analysis went into a new workspace that the browser now holds the
+    # key of, not into the one that had just been removed.
+    assert h.cookie != old_cookie
+    new_id = h.call("GET", "/api/workspace").json()["id"]
+    assert new_id != old_id
+    labels = [a["request"]["label"] for a in h.call("GET", "/api/analyses").json()["analyses"]]
+    assert sorted(labels) == ["After a long break", "Sample site"]
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = ?1", old_id) == [(0,)]
+    assert h.sql("SELECT DISTINCT workspace_id FROM analyses WHERE label = 'After a long break'") == [
+        (new_id,)
+    ]
+
+
+def test_a_bearer_key_whose_workspace_is_removed_mid_request_is_refused(h, monkeypatch):
+    made = h.browser().call("POST", "/api/workspace").json()
+    h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id = ?2", _days_ago(45), made["id"])
+    state = _purge_just_before_the_touch(h, monkeypatch)
+    before = h.sql("SELECT count(*) FROM analyses")
+
+    resp = h.browser().call(
+        "POST", "/api/analyses", start(), headers={"authorization": f"Bearer {made['key']}"}
+    )
+    assert state["purged"]
+    assert resp.status == 401
+    assert "set-cookie" not in resp.headers
+    assert h.sql("SELECT count(*) FROM analyses") == before
+    assert _workspaces(h) == []
+
+
+def test_a_workspace_touched_first_survives_the_cleanup(h):
+    """The other order: seen again before the cleanup looks, it is kept."""
+    _sample_data(h)
+    h.call("GET", "/api/analyses")
+    wid = h.call("GET", "/api/workspace").json()["id"]
+    h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id = ?2", _days_ago(45), wid)
+    assert h.call("GET", "/api/analyses").status == 200  # touches it
+    asyncio.run(h.worker.purge())
+    assert h.call("GET", "/api/workspace").json()["id"] == wid
+    assert len(h.call("GET", "/api/analyses").json()["analyses"]) == 1
+
+
 # -- the migration -----------------------------------------------------------
 
 
