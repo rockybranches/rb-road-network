@@ -887,18 +887,53 @@ function showWorkspace(workspace) {
   $("#workspace-sample").hidden = !(workspace && workspace.sample);
 }
 
+// Copy text that is still on its way (a promise). Safari lets a page write to
+// the clipboard only while it is handling the click, so the write is started
+// at once and given the text when it comes. Browsers that do not take a
+// promise there allow a write a few seconds after the click instead.
+async function copyWhenReady(text) {
+  if (navigator.clipboard && window.ClipboardItem) {
+    const blob = text.then((value) => new Blob([value], { type: "text/plain" }));
+    blob.catch(() => {}); // a failure is reported from `text` below
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      return;
+    } catch {
+      // Not written: try the plain way, once the text is here.
+    }
+  }
+  const value = await text;
+  await navigator.clipboard.writeText(value);
+}
+
 $("#workspace-copy-key").addEventListener("click", async (event) => {
   const button = event.currentTarget;
+  const shown = $("#workspace-key-shown");
+  const field = $("#workspace-key-text");
   showError($("#workspace-error"), "");
-  try {
+  shown.hidden = true;
+  field.value = "";
+  const key = (async () => {
     await ensureWorkspace();
-    const { key } = await api("/api/workspace/key");
-    await navigator.clipboard.writeText(key);
+    return (await api("/api/workspace/key")).key;
+  })();
+  try {
+    await copyWhenReady(key);
     button.textContent = "Copied. Keep it private";
+    setTimeout(() => (button.textContent = "Copy workspace key"), 2500);
   } catch (error) {
-    showError($("#workspace-error"), `The key could not be copied: ${error.message}`);
+    // Either there is no key to copy, or the browser would not copy it. In
+    // the second case the key is shown, so that it can still be taken along.
+    const value = await key.catch(() => null);
+    if (value) {
+      field.value = value;
+      shown.hidden = false;
+      field.focus();
+      field.select();
+    } else {
+      showError($("#workspace-error"), `The key could not be copied: ${error.message}`);
+    }
   }
-  setTimeout(() => (button.textContent = "Copy workspace key"), 2500);
 });
 
 $("#workspace-switch").addEventListener("click", () => {

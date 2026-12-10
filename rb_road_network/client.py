@@ -73,8 +73,8 @@ class KeyStore:
         with it the keys of every other Worker address.
         """
         try:
-            text = self.path.read_text(encoding="utf-8")
-        except FileNotFoundError:
+            raw = self.path.read_bytes()
+        except (FileNotFoundError, NotADirectoryError):  # nothing there
             return {}
         except OSError as exc:
             raise ApiError(
@@ -82,8 +82,8 @@ class KeyStore:
                 f"{exc.strerror or exc}. Nothing was changed."
             ) from None
         try:
-            data = json.loads(text)
-        except ValueError:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:  # not text, or not JSON
             data = None
         if not isinstance(data, dict):
             raise ApiError(
@@ -97,6 +97,15 @@ class KeyStore:
         key = self._read().get(base_url)
         return key if isinstance(key, str) and key else None
 
+    def _cannot_save(self, exc):
+        """What to tell the user when the store cannot be written."""
+        return ApiError(
+            f"could not save a workspace key in {self.path}: {exc.strerror or exc}. "
+            f"The saved keys were left as they were. Point {CONFIG_DIR_ENV} at a "
+            "directory this command can write to, or give a key with "
+            f"--workspace-key or {KEY_ENV}."
+        )
+
     @contextlib.contextmanager
     def _locked(self):
         """Hold the store for one read-change-write, across processes.
@@ -105,20 +114,31 @@ class KeyStore:
         store itself is replaced on every write. The system drops it if the
         command dies, so it cannot be left behind.
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            else:
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(
+                self.path.with_name(self.path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600
+            )
+        except OSError as exc:
+            raise self._cannot_save(exc) from None
+        try:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                else:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            except OSError as exc:
+                raise self._cannot_save(exc) from None
             yield
         finally:
             os.close(fd)  # closing releases the lock
 
     def _write(self, data):
         # A new file, private from the start, moved over the old one whole.
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
+        try:
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
+        except OSError as exc:
+            raise self._cannot_save(exc) from None
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -127,10 +147,29 @@ class KeyStore:
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
-        except BaseException:
+        except BaseException as exc:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
+            if isinstance(exc, OSError):
+                raise self._cannot_save(exc) from None
             raise
+
+    def check(self):
+        """Stop now if a key could not be saved here.
+
+        Asked before the Worker is told to make a workspace, so that a
+        store that cannot be written does not leave a new workspace behind
+        on every command.
+        """
+        with self._locked():
+            self._read()
+            try:
+                fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
+            except OSError as exc:
+                raise self._cannot_save(exc) from None
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
     def put(self, base_url, key):
         """Save `key` for a Worker address, in place of any saved one."""
@@ -219,6 +258,7 @@ class Client:
         Worker in the meantime is kept and used instead: the workspace just
         made is then left unused, and the Worker removes it in time.
         """
+        self.key_store.check()
         try:
             made = self._json("POST", "/api/workspace", workspace=False)
         except ApiError as exc:

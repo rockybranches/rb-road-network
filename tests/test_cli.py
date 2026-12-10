@@ -547,7 +547,7 @@ def test_a_store_that_cannot_be_read_is_never_overwritten(config_dir, monkeypatc
     path = config_dir / "workspaces.json"
     KeyStore().put("https://one.example", "rbw_one")
     before = path.read_text()
-    real = type(path).read_text
+    real = type(path).read_bytes
 
     def unreadable(self, *args, **kwargs):
         if self == path:
@@ -555,7 +555,7 @@ def test_a_store_that_cannot_be_read_is_never_overwritten(config_dir, monkeypatc
         return real(self, *args, **kwargs)
 
     with monkeypatch.context() as patched:
-        patched.setattr(type(path), "read_text", unreadable)
+        patched.setattr(type(path), "read_bytes", unreadable)
         store = KeyStore()
         for use in (
             lambda: store.get("https://two.example"),
@@ -582,6 +582,57 @@ def test_an_unreadable_store_stops_the_command_before_it_makes_a_workspace(worke
         "-f", str(tmp_path / "b.tex"),
     )  # fmt: skip
     assert given.exit_code == 0, given.output
+
+
+def test_a_store_that_is_not_text_is_never_overwritten(config_dir):
+    path = config_dir / "workspaces.json"
+    path.write_bytes(b"\xff\xfe\x00 not text")
+    store = KeyStore()
+    for use in (
+        lambda: store.get("https://one.example"),
+        lambda: store.put("https://one.example", "rbw_one"),
+        lambda: store.claim("https://one.example", "rbw_one"),
+    ):
+        with pytest.raises(ApiError, match="does not hold saved workspace keys"):
+            use()
+    assert path.read_bytes() == b"\xff\xfe\x00 not text"
+
+
+def test_a_store_that_cannot_be_written_stops_the_command_before_it_makes_a_workspace(
+    worker, tmp_path, monkeypatch
+):
+    """Otherwise every command would leave a new workspace on the Worker
+    whose key was never kept."""
+    in_the_way = tmp_path / "a-file"
+    in_the_way.write_text("")
+    monkeypatch.setenv("RB_CONFIG_DIR", str(in_the_way / "config"))  # cannot be made
+    result = invoke(worker, "run", "--lat", "33", "--lon", "-84", "-f", str(tmp_path / "a.tex"))
+    assert result.exit_code == 1
+    assert "could not save a workspace key" in result.output
+    assert "RB_CONFIG_DIR" in result.output and "Traceback" not in result.output
+    assert worker.keys == {} and worker.analyses == {}
+    new = invoke(worker, "workspace", "--new")
+    assert new.exit_code == 1 and "could not save a workspace key" in new.output
+    assert worker.keys == {}
+    # A key given outright does not need the store.
+    worker.keys["rbw_given"] = "w-given"
+    given = invoke(
+        worker, "--workspace-key", "rbw_given", "run", "--lat", "33", "--lon", "-84",
+        "-f", str(tmp_path / "b.tex"),
+    )  # fmt: skip
+    assert given.exit_code == 0, given.output
+
+
+def test_a_directory_that_takes_no_new_file_stops_the_command_too(worker, tmp_path, config_dir, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("rb_road_network.client.tempfile.mkstemp", full)
+    result = invoke(worker, "run", "--lat", "33", "--lon", "-84", "-f", str(tmp_path / "a.tex"))
+    assert result.exit_code == 1
+    assert "could not save a workspace key" in result.output
+    assert "No space left on device" in result.output
+    assert worker.keys == {} and worker.analyses == {}
 
 
 def test_commands_running_at_once_do_not_lose_each_others_keys(config_dir):
@@ -615,7 +666,7 @@ def test_a_failed_save_leaves_the_saved_keys_as_they_were(config_dir, monkeypatc
 
     with monkeypatch.context() as patched:
         patched.setattr("rb_road_network.client.os.replace", fail)
-        with pytest.raises(OSError):
+        with pytest.raises(ApiError, match="could not save a workspace key .*disk full"):
             store.put("https://two.example", "rbw_two")
     assert json.loads((config_dir / "workspaces.json").read_text()) == {"https://one.example": "rbw_one"}
     assert sorted(p.name for p in config_dir.iterdir()) == ["workspaces.json", "workspaces.json.lock"]
