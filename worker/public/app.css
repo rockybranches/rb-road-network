@@ -121,8 +121,8 @@ button, .button {
   cursor: pointer;
 }
 
-/* The display rule above would otherwise override the hidden attribute. */
-button[hidden], .button[hidden] { display: none; }
+/* The display rules above would otherwise override the hidden attribute. */
+button[hidden], .button[hidden], form[hidden], label[hidden] { display: none; }
 button:disabled { opacity: 0.6; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
 button.danger { color: var(--danger); }
@@ -172,6 +172,22 @@ tr.clickable:hover { background: var(--panel); }
 .list button:hover { border-color: var(--line); }
 .list strong { display: block; }
 .list small { color: var(--muted); }
+
+/* Marks a saved analysis or batch that came with the workspace. */
+.tag {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+
+#workspace { margin-top: 28px; padding-top: 4px; border-top: 1px solid var(--line); }
+#workspace-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.warning { background: var(--warn-bg); color: var(--warn-text); border-radius: 6px; padding: 8px 10px; }
 
 .status-done { color: inherit; }
 .status-failed { color: var(--danger); }

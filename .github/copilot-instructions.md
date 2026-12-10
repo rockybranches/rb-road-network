@@ -23,5 +23,8 @@ road, report the US counties reached and their population.
   sets a relative `UV_PYTHON` that does not exist there.
 - Runtime dependencies of the Worker must run in Pyodide; the list is empty
   on purpose.
-- The API has no authentication of its own. Do not give the Worker a public
-  address without Cloudflare Access in front of it.
+- There are no accounts. Stored analyses and batches belong to a workspace,
+  opened by a key (`worker/src/rbnet/workspace.py`). Every statement in
+  `worker/src/entry.py` that reads or changes `analyses` or `batches` for a
+  request must be limited to the caller's workspace, and every new route
+  needs a line in `test_one_workspace_cannot_reach_anothers_rows`.

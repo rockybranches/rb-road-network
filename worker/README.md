@@ -3,7 +3,8 @@
 Cloudflare Python Worker that answers "which counties, and how many people,
 are within a road distance of this point" from data stored in D1. It serves
 a map page, keeps every analysis run from that page, and runs batches of
-sites from a CSV.
+sites from a CSV. What it keeps is private to each user: see
+[Workspaces](#workspaces).
 
 ## How it works
 
@@ -16,6 +17,8 @@ sites from a CSV.
   `county_population` tables, and are summarised into the report.
 - Stored analyses live in the `analyses` table: the request, the full result
   and a coarse (1 km) copy of the reachable area for drawing on a map.
+- Every stored analysis and batch belongs to one workspace, and a request
+  reads and changes only the rows of its own.
 - A batch is a set of `analyses` rows created as `pending` from a sites CSV.
   The page then runs them one request at a time, so a batch of any size
   stays within Worker limits and can be stopped and resumed. It needs the
@@ -34,9 +37,79 @@ sites from a CSV.
 - `src/rbnet/area.py` — the stored reachable area and its GeoJSON
 - `src/rbnet/detail.py` — the fully detailed result, in the legacy layout
 - `src/rbnet/params.py` — request validation, the sites CSV, the batch summary
+- `src/rbnet/workspace.py` — workspace keys, the cookie, and what a new
+  workspace is given
 - `migrations/` — D1 schema
 - `tests/` — run with ordinary pytest; `rbnet` has no Cloudflare imports
 - `../tools/ingest/` — local tools that build the SQL loaded into D1
+
+## Workspaces
+
+The Worker has no accounts and asks nobody to sign in. Instead, every
+browser or client gets a **workspace**: a private set of analyses and
+batches. Nothing stored in one workspace can be listed, read, run, changed
+or deleted from another; a row of another workspace answers "not found",
+exactly as a row that does not exist.
+
+- **How a caller is recognised.** A caller asks for a workspace once and is
+  handed a random key. The map page asks with `GET /api/workspace` before
+  its first request that needs one, and gets the key as a cookie
+  (`rb_workspace`, `HttpOnly`, `SameSite=Lax`, `Secure`) that page scripts
+  cannot read. The command-line client and other programs ask with
+  `POST /api/workspace` and send the key as `Authorization: Bearer <key>`.
+  The database keeps only the SHA-256 of the key (`workspaces.key_hash`).
+  Without a workspace, the routes under `/api/analyses` and `/api/batches`
+  answer 401; none of them makes one.
+- **The key is the whole of the access.** Whoever has it has the workspace,
+  and a workspace whose key is lost cannot be recovered. The map page shows
+  the key on request ("Your workspace", "Copy workspace key") and can switch
+  to another ("Use another key"), which is how one workspace is used from a
+  second browser or from the command-line client.
+- **Sample data.** A new workspace starts with a copy of everything in the
+  workspace `sample`: its stand-alone analyses and its batches, up to 200
+  rows in all (`SEED_MAX_ROWS`). The copies are ordinary rows that the user
+  can run, change and delete without touching the sample or anyone else's
+  copy. A copy has no detailed result; it is built again on request. The id
+  of a sample row also works as a name for the caller's copy, so one link
+  to a sample analysis (`/#a/<id>`) opens for every visitor.
+- **Looking after the sample data.** Set the secret `SAMPLE_WORKSPACE_KEY`
+  to a long random string (32 to 128 letters, digits, `-` or `_`). Entered
+  on the map page under "Use another key", it opens the sample workspace
+  itself: what is saved or deleted there is what new workspaces start with
+  from then on. Existing workspaces keep the copy they were given. Without
+  the secret the sample workspace cannot be opened by anyone.
+
+  ```bash
+  openssl rand -hex 32          # a key; keep it somewhere safe
+  uv run pywrangler secret put SAMPLE_WORKSPACE_KEY
+  ```
+
+- **Cleaning up.** A cron trigger runs once a day and removes workspaces
+  that were opened but never used: nothing run, deleted or built, and not
+  seen for 30 days. Such a workspace holds only its untouched sample copy,
+  and a browser that comes back is given a new one. A workspace that has
+  been used is never removed.
+- **What this does not do.** It keeps users' stored work apart; it does not
+  limit how much anyone runs or stores. Use Cloudflare rate limiting rules
+  for that, or put Cloudflare Access in front (see "Deploying") to choose
+  who can reach the Worker at all.
+
+Requests that change something are refused when a browser sends them from
+another site's page (the `Origin` header must be the Worker's own address).
+
+The cookie belongs to the whole browser, so all its tabs share one
+workspace. When one tab switches to another key the others reload, and the
+Worker refuses any request from a page that is still showing the workspace
+the browser has left (the page names it in `X-RB-Workspace`; the answer is
+409 with `workspace_changed`), so nothing is saved into a workspace the page
+is not showing. Only two requests ever set the cookie: asking for the
+workspace (`GET /api/workspace`, which also renews it) and switching. The
+page sends those one at a time across all its tabs, and nothing else it
+does (scripts, download links) can set the cookie, so an answer that
+arrives late cannot put back a workspace the browser has left.
+
+A new workspace's copy of the sample data is taken so that a batch arrives
+whole or not at all, also while the sample's owner is adding or deleting one.
 
 ## Build the data
 
@@ -115,10 +188,19 @@ curl "http://localhost:8787/api/status"
 curl "http://localhost:8787/api/analysis?lat=33.732&lon=-84.4166&radius_m=75000"
 curl "http://localhost:8787/api/analysis.tex?lat=33.732&lon=-84.4166&tons_per_person=4.5"
 
+# Stored analyses belong to a workspace: make one and keep its key.
+KEY=$(curl -s -X POST "http://localhost:8787/api/workspace" | jq -r .key)
+
 # Run and store; the response carries the id used by the other routes.
 curl -X POST "http://localhost:8787/api/analyses" -H "content-type: application/json" \
+  -H "authorization: Bearer $KEY" \
   -d '{"label": "Atlanta", "lat": 33.732, "lon": -84.4166}'
+curl "http://localhost:8787/api/analyses" -H "authorization: Bearer $KEY"
 ```
+
+The examples below leave the `authorization` header out for brevity; every
+route under `/api/analyses` and `/api/batches` needs it (or the page's
+cookie).
 
 Optional parameters: `radius_m` (default 75000), `tons_per_person` (default
 4.5) and `min_km2`, which leaves out counties with less reachable area than
@@ -209,10 +291,13 @@ State on 2026-11-11:
   on Workers Paid, behind Cloudflare Access. Without a sign-in every path,
   including the map page and all of `/api`, redirects to the Access login.
 
-The API has no login of its own: anyone who can reach the Worker can run,
-read and delete analyses. The steps below, all done for this deployment,
-keep it unreachable until Cloudflare Access is in front of it; follow them
-again for a new one.
+Anyone who can reach the Worker can run analyses, and gets a workspace of
+their own for what they store (see [Workspaces](#workspaces)); nobody
+reaches another workspace's rows. So the Worker can be public, and
+Cloudflare Access in front of it is a choice: it decides who may use the
+Worker at all. The steps below, all done for the `workers.dev` address of
+this deployment, keep a Worker unreachable until Access is in front of it;
+follow them for a new one that should not be public.
 
 1. Switch the account to Workers Paid (dashboard: Workers & Pages, Plans).
 2. Deploy with `workers_dev` and `preview_urls` set to `false` in
@@ -237,8 +322,33 @@ Worker's Access application with the action "Service Auth" that includes
 that token. The client sends it from `RB_ACCESS_CLIENT_ID` and
 `RB_ACCESS_CLIENT_SECRET`.
 
-If Access is later switched off for this Worker, the API is open to anyone
-with the address; the Worker does not check the sign-in itself.
+The Worker does not check the Access sign-in itself, and workspaces do not
+depend on it: with Access switched off, or on a public custom domain, the
+Worker is open to anyone with the address, each in their own workspace.
+
+### Workspaces: one-time setup
+
+Workspaces arrive with migration `0005_workspaces.sql`. Apply it and deploy
+the code that goes with it together, migration first:
+
+```bash
+uv run pywrangler d1 migrations apply DB --remote
+uv run pywrangler deploy
+```
+
+- Everything stored before the migration, which every visitor could see,
+  change and delete, becomes the **sample data**: each new workspace gets a
+  private copy, and the originals can only be changed through the sample
+  workspace. To choose what the sample data is, set `SAMPLE_WORKSPACE_KEY`
+  (see [Workspaces](#workspaces)) and tidy it on the map page.
+- The Worker of before the migration does not know about workspaces. An
+  analysis it stores between the two commands belongs to no workspace and
+  is shown to nobody; to make such rows sample data too, run
+  `UPDATE analyses SET workspace_id = 'sample' WHERE workspace_id IS NULL`
+  (and the same for `batches`) with `pywrangler d1 execute DB --remote`.
+- The deploy adds the daily cron trigger. It needs no setup.
+- Links to stored analyses that were shared before keep working: they now
+  open each visitor's own copy.
 
 ### Detailed results: one-time setup
 

@@ -3,10 +3,17 @@
 Everything under /api is handled here; all other paths are the static map
 page in `public/`, which Cloudflare serves without invoking this code.
 
+Every stored analysis and batch belongs to one workspace, and a request
+sees only its own workspace's rows; see "Workspaces" below.
+
 Routes
   GET    /api/status                      which datasets are loaded
   GET    /api/analysis                    run an analysis, do not store it
   GET    /api/analysis.tex                the same, as the legacy LaTeX table
+  GET    /api/workspace                   the caller's workspace (made if new)
+  POST   /api/workspace                   make a new workspace, return its key
+  GET    /api/workspace/key               the caller's workspace key
+  POST   /api/workspace/switch            point this browser at another key
   POST   /api/analyses                    run an analysis and store it
   GET    /api/analyses                    recent stand-alone analyses
   GET    /api/analyses/{id}               a stored analysis with its result
@@ -40,6 +47,38 @@ A detailed result (every reached 250 m cell, in the legacy GeoJSON layout;
 see rbnet/detail.py) runs in the background: the POST queues the analysis
 on DETAIL_QUEUE and returns at once, `queue` below runs the search again
 and writes the file to the DETAILS bucket, and the client polls the GET.
+
+Workspaces
+  There are no accounts. A workspace is identified by a random key (see
+  rbnet/workspace.py): the map page holds it in an HttpOnly cookie, the
+  command-line client sends `Authorization: Bearer <key>`. A browser with no
+  key, or one that is not known, is given a new workspace when it asks for
+  its workspace (GET /api/workspace), and nowhere else: every other route
+  under /api/analyses and /api/batches answers 401 to a caller without one.
+  An unknown bearer key is refused with 401 as well.
+
+  A new workspace starts with a copy of the rows of the workspace 'sample'.
+  A copy is a separate row with its own id, and carries the id of the row
+  it came from as `sample_id`. That id also works in the workspace's routes,
+  as a name for its copy, so one link to a sample analysis opens for
+  everybody (the map page puts it in the links it makes). The sample workspace itself is opened
+  only with the key in the SAMPLE_WORKSPACE_KEY secret, if that is set.
+
+  The cookie belongs to the whole browser, so a page can be left behind:
+  another tab switches workspace, and this one still shows the old one. The
+  map page therefore names the workspace it is showing in `X-RB-Workspace`,
+  and a request that names a workspace other than the caller's is refused
+  with 409 and `workspace_changed`, before it reads or stores anything.
+
+  For the same reason the cookie is set in only two places, which the page
+  calls one at a time under a lock shared by its tabs: GET /api/workspace
+  (which makes a workspace if need be, and renews the cookie) and
+  POST /api/workspace/switch. No other route sets it, whether the page
+  calls it through a script, a download link or the address bar, so no
+  answer can arrive late and undo a switch.
+
+  The first three routes above read no stored rows and need no workspace.
+  `scheduled` removes workspaces that never did anything (see `purge`).
 """
 
 import json
@@ -47,13 +86,14 @@ import secrets
 import time
 import traceback
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 from workers import Response, WorkerEntrypoint
 
 from rbnet import area as ar
 from rbnet import detail as dt
+from rbnet import workspace as ws
 from rbnet.analysis import CELL_KM2, AnalysisError, analyze, plan_window
 from rbnet.params import Params, parse_params, parse_sites_csv, summary_csv
 from rbnet.report import BASE_YEAR, REPORT_YEARS, TARGET_YEAR, build_report, to_latex
@@ -67,6 +107,20 @@ DETAIL_ATTEMPTS = 3
 # queues it afresh.
 DETAIL_STALE_S = 3600
 QUEUE_SEND_LIMIT = 100  # messages per sendBatch call
+# last_seen_at is written at most this often per workspace.
+SEEN_EVERY_S = 24 * 3600
+# A workspace that never ran, deleted or built anything holds only its copy
+# of the sample data. One not seen for this long is removed (see `purge`).
+UNTOUCHED_DAYS = 30
+PURGE_LIMIT = 500  # workspaces per scheduled run
+# Rows of removed workspaces are deleted a chunk at a time, so that no one
+# statement runs long. A run can remove PURGE_LIMIT workspaces of up to
+# ws.SEED_MAX_ROWS copies each; a run's passes cover twice that, so the
+# cleanup keeps up at the busiest and catches up after a run that stopped.
+# Counting the statements: 2 for the workspaces, then a count and at most
+# ORPHAN_PASSES deletes for each of the two tables.
+ORPHAN_CHUNK = 25000  # rows per DELETE
+ORPHAN_PASSES = 8  # DELETEs per table per run
 
 TILES_SQL = (
     "SELECT layer, tx, ty, hex(data) AS h FROM raster_tiles "
@@ -96,6 +150,7 @@ DETAIL_JSON = (
 )
 RECORD = (
     "json_object('id', id, 'batch_id', batch_id, 'seq', seq, 'status', status, "
+    "'sample_id', sample_id, "
     "'error', error, 'created_at', created_at, 'completed_at', completed_at, "
     "'request', json_object('label', label, 'lat', lat, 'lon', lon, "
     "'radius_m', radius_m, 'tons_per_person', tons_per_person, 'min_km2', min_km2), "
@@ -105,15 +160,31 @@ RECORD = (
     "'population_target', population_target) END"
 )
 RECORD_SQL = f"SELECT {RECORD}) AS j FROM analyses "
-FULL_RECORD_SQL = f"SELECT {RECORD}, 'result', json(result)) AS j FROM analyses WHERE id = ?1"
+# Every route reads a row through one of these two, so a row of another
+# workspace is simply not found. ?1 is the id asked for and ?2 the caller's
+# workspace; the id of a sample row stands for the workspace's copy of it.
+OWN_ANALYSIS = (
+    "(SELECT id FROM analyses WHERE workspace_id = ?2 "
+    "AND (id = ?1 OR sample_id = ?1) ORDER BY (id = ?1) DESC LIMIT 1)"
+)
+OWN_BATCH = (
+    "(SELECT id FROM batches WHERE workspace_id = ?2 "
+    "AND (id = ?1 OR sample_id = ?1) ORDER BY (id = ?1) DESC LIMIT 1)"
+)
+FULL_RECORD = f"SELECT {RECORD}, 'result', json(result)) AS j FROM analyses "
+FULL_RECORD_SQL = FULL_RECORD + f"WHERE id = {OWN_ANALYSIS}"
+# The queue consumer works on an id the Worker queued itself, for whichever
+# workspace asked; nothing a client sends reaches this one.
+QUEUED_RECORD_SQL = FULL_RECORD + "WHERE id = ?1"
 
 # Rows are written from one bound JSON array for the same reason: optional
 # values arrive as JSON nulls, and a whole batch is a single statement.
 INSERT_SQL = (
-    "INSERT INTO analyses (id, batch_id, seq, label, lat, lon, radius_m, "
+    "INSERT INTO analyses (id, workspace_id, batch_id, seq, label, lat, lon, radius_m, "
     "tons_per_person, min_km2, status, created_at, completed_at, counties, "
     "reached_km2, population_base, population_target, result, area) "
-    "SELECT v->>'id', v->>'batch_id', v->>'seq', v->>'label', v->>'lat', v->>'lon', "
+    "SELECT v->>'id', v->>'workspace_id', v->>'batch_id', v->>'seq', v->>'label', "
+    "v->>'lat', v->>'lon', "
     "v->>'radius_m', v->>'tons_per_person', v->>'min_km2', v->>'status', "
     "v->>'created_at', v->>'completed_at', v->>'counties', v->>'reached_km2', "
     "v->>'population_base', v->>'population_target', v->>'result', "
@@ -136,8 +207,52 @@ DETAIL_FINISH_SQL = (
     "detail_error = ?2->>'error', detail_completed_at = ?2->>'completed_at', "
     "detail_points = ?2->>'points', detail_bytes = ?2->>'bytes' WHERE id = ?1"
 )
+# A new workspace's copy of the sample rows: ?1 is the new workspace and ?2
+# a JSON array naming each copy (see workspace.plan_seed). The detailed
+# result is not copied; it can be built again in the copy.
+#
+# The sample can change while it is being copied (its owner makes or
+# deletes a batch). Each statement here sees it whole at one moment, and
+# together they keep a copied batch whole: the plan is read in one
+# statement, the rows are copied before their batches, a batch is copied
+# only if its rows were, and rows whose batch was not copied are removed.
+SAMPLE_PLAN_SQL = (
+    "SELECT json_object('id', a.id, 'batch_id', a.batch_id, "
+    "'batch_created_at', b.created_at) AS j FROM analyses a "
+    "LEFT JOIN batches b ON b.id = a.batch_id AND b.workspace_id = a.workspace_id "
+    "WHERE a.workspace_id = ?1 ORDER BY a.created_at DESC, a.id"
+)
+COPY_BATCHES_SQL = (
+    "INSERT INTO batches (id, workspace_id, sample_id, label, created_at) "
+    "SELECT v->>'new', ?1, s.id, s.label, s.created_at "
+    "FROM (SELECT value AS v FROM json_each(?2)) "
+    f"JOIN batches s ON s.id = v->>'old' AND s.workspace_id = '{ws.SAMPLE_ID}' "
+    "WHERE EXISTS (SELECT 1 FROM analyses c "
+    "WHERE c.workspace_id = ?1 AND c.batch_id = v->>'new')"
+)
+DROP_ROWS_WITHOUT_BATCH_SQL = (
+    "DELETE FROM analyses WHERE workspace_id = ?1 AND batch_id IS NOT NULL "
+    "AND batch_id NOT IN (SELECT id FROM batches WHERE workspace_id = ?1)"
+)
+COPY_ANALYSES_SQL = (
+    "INSERT INTO analyses (id, workspace_id, sample_id, batch_id, seq, label, lat, "
+    "lon, radius_m, tons_per_person, min_km2, status, error, created_at, "
+    "completed_at, counties, reached_km2, population_base, population_target, "
+    "result, area) "
+    "SELECT v->>'new', ?1, s.id, v->>'batch', s.seq, s.label, s.lat, s.lon, "
+    "s.radius_m, s.tons_per_person, s.min_km2, s.status, s.error, s.created_at, "
+    "s.completed_at, s.counties, s.reached_km2, s.population_base, "
+    "s.population_target, s.result, s.area "
+    "FROM (SELECT value AS v FROM json_each(?2)) "
+    f"JOIN analyses s ON s.id = v->>'old' AND s.workspace_id = '{ws.SAMPLE_ID}'"
+)
+WORKSPACE = (
+    "SELECT json_object('id', id, 'created_at', created_at, "
+    "'last_seen_at', last_seen_at, 'changed_at', changed_at) AS j FROM workspaces "
+)
 BATCHES_SQL = (
     "SELECT json_object('id', b.id, 'label', b.label, 'created_at', b.created_at, "
+    "'sample_id', b.sample_id, "
     "'sites', count(a.id), "
     "'done', coalesce(sum(a.status = 'done'), 0), "
     "'failed', coalesce(sum(a.status = 'failed'), 0)) AS j "
@@ -153,14 +268,49 @@ class Conflict(Exception):
     """The request is valid but cannot be met yet; the message says why."""
 
 
+class WorkspaceChanged(Exception):
+    """The page that sent the request is showing a workspace the browser
+    no longer uses; it must reload before it reads or stores anything."""
+
+
+class Refused(Exception):
+    """The caller may not do this; `status` is 401 or 403."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+class Reply:
+    """What a route answers. `fetch` turns it into the Response, adding the
+    workspace cookie when the request was given a workspace."""
+
+    def __init__(self, body, status=200, headers=None):
+        self.body, self.status, self.headers = body, status, headers or {}
+
+
+class Session:
+    """Who is asking. The workspace is looked up, or made, by the first
+    route that needs it (`Default.enter`), once per request."""
+
+    def __init__(self, request):
+        self.request = request
+        self.workspace = None  # the workspaces row, as a dict
+        self.key = None  # the key the caller holds for it
+        self.by_cookie = False  # whether that key came in the cookie
+        self.cookie = None  # Set-Cookie value to answer with, if any
+
+    def header(self, name):
+        value = self.request.headers.get(name)
+        return str(value) if value else None
+
+
 def _json(obj, status=200):
-    return Response(
-        json.dumps(obj), status=status, headers={"content-type": "application/json"}
-    )
+    return Reply(json.dumps(obj), status, {"content-type": "application/json"})
 
 
 def _text(body, content_type="text/plain; charset=utf-8"):
-    return Response(body, headers={"content-type": content_type})
+    return Reply(body, headers={"content-type": content_type})
 
 
 def _now():
@@ -178,6 +328,15 @@ def _age_s(iso):
 
 def _new_id():
     return secrets.token_hex(8)
+
+
+def _public(workspace):
+    """What a client is told about a workspace. Never the key or its hash."""
+    return {
+        "id": workspace["id"],
+        "created_at": workspace["created_at"],
+        "sample": workspace["id"] == ws.SAMPLE_ID,
+    }
 
 
 def _stored_fields(result, area):
@@ -203,79 +362,333 @@ class Default(WorkerEntrypoint):
         url = urlparse(request.url)
         parts = [p for p in url.path.split("/") if p]
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        session = Session(request)
         try:
-            if parts[:1] == ["api"]:
-                return await self.route(request, request.method, parts[1:], query)
-            raise NotFound
+            if parts[:1] != ["api"]:
+                raise NotFound
+            method = str(request.method)
+            if method not in ("GET", "HEAD") and not ws.same_origin(
+                request.url, session.header("origin")
+            ):
+                raise Refused("this request did not come from this site's page", 403)
+            reply = await self.route(request, method, parts[1:], query, session)
         except AnalysisError as exc:
-            return _json({"error": str(exc)}, 400)
+            reply = _json({"error": str(exc)}, 400)
+        except Refused as exc:
+            reply = _json({"error": str(exc)}, exc.status)
         except NotFound:
-            return _json({"error": "not found"}, 404)
+            reply = _json({"error": "not found"}, 404)
         except Conflict as exc:
-            return _json({"error": str(exc)}, 409)
+            reply = _json({"error": str(exc)}, 409)
+        except WorkspaceChanged:
+            reply = _json(
+                {
+                    "error": "This browser has switched to another workspace. "
+                    "Reload the page to carry on.",
+                    "workspace_changed": True,
+                },
+                409,
+            )
         except Exception:
             traceback.print_exc()  # goes to the Worker's logs
-            return _json({"error": "internal error"}, 500)
+            reply = _json({"error": "internal error"}, 500)
+        # Answers differ by workspace, so nothing in between may keep one.
+        headers = {**reply.headers, "cache-control": "no-store"}
+        if session.cookie:
+            # Also on an error: the workspace was made, so the browser must
+            # learn its key or the next request would make another.
+            headers["set-cookie"] = session.cookie
+        return Response(reply.body, status=reply.status, headers=headers)
 
-    async def route(self, request, method, parts, query):
+    async def route(self, request, method, parts, query, session):
+        # Routes that read no stored rows, and so need no workspace.
         match (method, parts):
             case ("GET", ["status"]):
-                return _json(await self.status())
+                return _json(await self.status(session))
             case ("GET", ["analysis"]):
                 result, _ = await self.compute(parse_params(query))
                 return _json(result)
             case ("GET", ["analysis.tex"]):
                 result, _ = await self.compute(parse_params(query))
                 return _text(to_latex(result["report"]))
+            case ("POST", ["workspace"]):
+                key = ws.new_key()
+                created = await self.create_workspace(key)
+                return _json({**_public(created), "key": key}, 201)
+            case ("POST", ["workspace", "switch"]):
+                return _json(await self.switch(await self.body(request), session))
+
+        # Everything else happens inside the caller's workspace: `w` is its
+        # id, and every statement below is limited to it. A path that is not
+        # a route at all is turned away first, so it cannot make a workspace.
+        if method not in ("GET", "POST", "DELETE") or parts[:1] not in (
+            ["workspace"],
+            ["analyses"],
+            ["batches"],
+        ):
+            raise NotFound
+        #
+        # Only asking for the workspace makes one. A page that names the
+        # workspace it is showing must be in it: if its cookie opens
+        # another, or none any more, it is sent back to start afresh.
+        showing = session.header("x-rb-workspace")
+        asking = (method, parts) == ("GET", ["workspace"])
+        found = await self.enter(session, create=asking and not showing)
+        if showing and (found is None or showing != found["id"]):
+            raise WorkspaceChanged
+        if found is None:
+            raise Refused(
+                "no workspace: ask for one with GET /api/workspace (the map page "
+                "does), or send a workspace key",
+                401,
+            )
+        w = found["id"]
+        match (method, parts):
+            case ("GET", ["workspace"]):
+                if session.by_cookie:
+                    # The one place the cookie is renewed before it expires.
+                    # The page asks this under the lock it also switches
+                    # workspace under, so a renewal that arrives late cannot
+                    # put back a workspace the browser has since left.
+                    self.give_cookie(session, session.key)
+                return _json(_public(session.workspace))
+            case ("GET", ["workspace", "key"]):
+                return _json({**_public(session.workspace), "key": session.key})
             case ("POST", ["analyses"]):
-                return _json(await self.create_analysis(await self.body(request)), 201)
+                return _json(await self.create_analysis(await self.body(request), session), 201)
             case ("GET", ["analyses"]):
-                return _json({"analyses": await self.list_analyses()})
+                return _json({"analyses": await self.list_analyses(w)})
             case ("GET", ["analyses", aid]):
-                return _json(await self.record(aid))
+                return _json(await self.record(aid, w))
             case ("GET", ["analyses", aid, "report.tex"]):
-                record = await self.record(aid)
+                record = await self.record(aid, w)
                 if not record["result"]:
                     raise NotFound
                 return _text(to_latex(record["result"]["report"]))
             case ("GET", ["analyses", aid, "area.geojson"]):
-                return _text(json.dumps(await self.area(aid)), "application/geo+json")
+                return _text(json.dumps(await self.area(aid, w)), "application/geo+json")
             case ("POST", ["analyses", aid, "detail"]):
-                return _json(await self.request_details([await self.record(aid)]), 202)
+                records = [await self.record(aid, w)]
+                return _json(await self.request_details(records, session), 202)
             case ("GET", ["analyses", aid, "detail"]):
-                record = await self.record(aid)
-                return _json({"id": aid, "detail": record["detail"]})
+                record = await self.record(aid, w)
+                return _json({"id": record["id"], "detail": record["detail"]})
             case ("GET", ["analyses", aid, "detail.geojson"]):
-                return await self.detail_file(aid)
+                return await self.detail_file(await self.record(aid, w))
             case ("POST", ["analyses", aid, "run"]):
-                return _json(await self.run_analysis(aid))
+                return _json(await self.run_analysis(aid, session))
             case ("DELETE", ["analyses", aid]):
-                record = await self.record(aid)
-                await self.execute("DELETE FROM analyses WHERE id = ?1", aid)
+                record = await self.record(aid, w)
+                await self.mark_changed(session)
+                await self.execute(
+                    "DELETE FROM analyses WHERE id = ?1 AND workspace_id = ?2",
+                    record["id"],
+                    w,
+                )
                 await self.delete_details([record])
-                return _json({"deleted": aid})
+                return _json({"deleted": record["id"]})
             case ("POST", ["batches"]):
-                return _json(await self.create_batch(await self.body(request)), 201)
+                return _json(await self.create_batch(await self.body(request), session), 201)
             case ("GET", ["batches"]):
-                return _json({"batches": await self.list_batches()})
+                return _json({"batches": await self.list_batches(w)})
             case ("GET", ["batches", bid]):
-                return _json(await self.batch(bid))
+                return _json(await self.batch(bid, w))
             case ("GET", ["batches", bid, "summary.csv"]):
-                batch = await self.batch(bid)
+                batch = await self.batch(bid, w)
                 return _text(summary_csv(batch["analyses"]), "text/csv; charset=utf-8")
             case ("POST", ["batches", bid, "detail"]):
-                batch = await self.batch(bid)
+                batch = await self.batch(bid, w)
                 done = [a for a in batch["analyses"] if a["status"] == "done"]
                 if not done:
                     raise Conflict("no site in this batch has finished yet")
-                return _json(await self.request_details(done), 202)
+                return _json(await self.request_details(done, session), 202)
             case ("DELETE", ["batches", bid]):
-                batch = await self.batch(bid)
-                await self.execute("DELETE FROM analyses WHERE batch_id = ?1", bid)
-                await self.execute("DELETE FROM batches WHERE id = ?1", bid)
+                batch = await self.batch(bid, w)
+                await self.mark_changed(session)
+                await self.execute(
+                    "DELETE FROM analyses WHERE batch_id = ?1 AND workspace_id = ?2",
+                    batch["id"],
+                    w,
+                )
+                await self.execute(
+                    "DELETE FROM batches WHERE id = ?1 AND workspace_id = ?2",
+                    batch["id"],
+                    w,
+                )
                 await self.delete_details(batch["analyses"])
-                return _json({"deleted": bid})
+                return _json({"deleted": batch["id"]})
         raise NotFound
+
+    # -- workspaces --------------------------------------------------------
+
+    async def find_workspace(self, key):
+        """The workspace a key opens, or None."""
+        if not ws.valid_key(key):
+            return None
+        sample_key = getattr(self.env, "SAMPLE_WORKSPACE_KEY", None)
+        if sample_key and ws.valid_key(str(sample_key)) and ws.same_key(key, str(sample_key)):
+            found = await self.rows(WORKSPACE + "WHERE id = ?1", ws.SAMPLE_ID)
+        else:
+            found = await self.rows(
+                WORKSPACE + "WHERE key_hash = ?1 AND id <> ?2",
+                ws.key_hash(key),
+                ws.SAMPLE_ID,
+            )
+        return found[0] if found else None
+
+    async def create_workspace(self, key):
+        """Make a workspace opened by `key`, holding a copy of the sample data.
+
+        The row is written before the copies. If copying fails the request
+        fails and the key is never handed out, so the half-made workspace
+        is unreachable and `purge` removes it later.
+        """
+        now = _now()
+        wid = _new_id()
+        await self.execute(
+            "INSERT INTO workspaces (id, key_hash, created_at, last_seen_at) "
+            "VALUES (?1, ?2, ?3, ?3)",
+            wid,
+            ws.key_hash(key),
+            now,
+        )
+        analyses = await self.rows(SAMPLE_PLAN_SQL, ws.SAMPLE_ID)
+        batch_copies, copies = ws.plan_seed(analyses, _new_id)
+        if copies:
+            await self.execute(COPY_ANALYSES_SQL, wid, json.dumps(copies))
+        if batch_copies:
+            await self.execute(COPY_BATCHES_SQL, wid, json.dumps(batch_copies))
+            await self.execute(DROP_ROWS_WITHOUT_BATCH_SQL, wid)
+        return {"id": wid, "created_at": now, "last_seen_at": now, "changed_at": None}
+
+    async def enter(self, session, create=False):
+        """The caller's workspace, looked up once per request.
+
+        A browser without a known key is given a new workspace if `create`
+        is true (only GET /api/workspace asks for that); otherwise the
+        answer is None.
+        """
+        if session.workspace is not None:
+            return session.workspace
+        bearer = ws.bearer_key(session.header("authorization"))
+        if bearer is not None:
+            found = await self.find_workspace(bearer)
+            if found is None:
+                raise Refused("unknown workspace key", 401)
+            key = bearer
+        else:
+            key = ws.cookie_key(session.header("cookie"))
+            found = await self.find_workspace(key) if key else None
+            if found is None:
+                if not create:
+                    return None
+                key = ws.new_key()
+                found = await self.create_workspace(key)
+                self.give_cookie(session, key)
+        if _age_s(found["last_seen_at"]) > SEEN_EVERY_S:
+            await self.execute(
+                "UPDATE workspaces SET last_seen_at = ?2 WHERE id = ?1", found["id"], _now()
+            )
+            # `purge` removes only workspaces not seen for a month, so one
+            # it could remove always comes through here, and may have gone
+            # between the lookup and the line above. Look again: a row that
+            # is still there now carries today's date and is safe from it.
+            still = await self.rows(WORKSPACE + "WHERE id = ?1", found["id"])
+            if still:
+                found = still[0]
+            elif bearer is not None:
+                raise Refused("unknown workspace key", 401)
+            elif not create:
+                return None
+            else:
+                key = ws.new_key()
+                found = await self.create_workspace(key)
+                self.give_cookie(session, key)
+        session.workspace, session.key = found, key
+        session.by_cookie = bearer is None
+        return found
+
+    def give_cookie(self, session, key):
+        session.cookie = ws.set_cookie(key, ws.is_https(session.request.url))
+
+    async def mark_changed(self, session):
+        """Note that the workspace is in use, so `purge` leaves it alone.
+
+        Called once a request is known to be valid and about its own rows,
+        just before the statement that changes them: a request that is
+        refused leaves the workspace untouched, and one that fails halfway
+        has already marked it.
+        """
+        workspace = session.workspace
+        if workspace["changed_at"] is None and workspace["id"] != ws.SAMPLE_ID:
+            workspace["changed_at"] = _now()
+            await self.execute(
+                "UPDATE workspaces SET changed_at = ?2 WHERE id = ?1 AND changed_at IS NULL",
+                workspace["id"],
+                workspace["changed_at"],
+            )
+
+    async def switch(self, data, session):
+        """Point this browser at the workspace that `key` opens."""
+        key = data.get("key")
+        found = await self.find_workspace(key.strip()) if isinstance(key, str) else None
+        if found is None:
+            raise AnalysisError("no workspace has that key")
+        self.give_cookie(session, key.strip())
+        return _public(found)
+
+    async def purge(self):
+        """Remove workspaces that never did anything and are not coming back.
+
+        A workspace with no `changed_at` holds only its untouched copy of
+        the sample data, so removing it loses nothing: a browser that
+        returns with its key is simply given a new one with a fresh copy.
+        A workspace that has run, deleted or built anything is never removed.
+        """
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=UNTOUCHED_DAYS)
+        ).isoformat(timespec="seconds")
+        untouched = "changed_at IS NULL AND last_seen_at < ?1 AND id <> ?2"
+        stale = await self.rows(
+            "SELECT json_object('id', id) AS j FROM workspaces "
+            f"WHERE {untouched} ORDER BY last_seen_at LIMIT {PURGE_LIMIT}",
+            cutoff,
+            ws.SAMPLE_ID,
+        )
+        ids = json.dumps([w["id"] for w in stale])
+        # The workspace rows go first, with the test repeated, and the
+        # copies only where the workspace is really gone: one that came back
+        # to life in between keeps everything.
+        await self.execute(
+            f"DELETE FROM workspaces WHERE {untouched} "
+            "AND id IN (SELECT value FROM json_each(?3))",
+            cutoff,
+            ws.SAMPLE_ID,
+            ids,
+        )
+        # The copies are found by their workspace being gone, not from the
+        # list above. If this run stops here, or one of these statements
+        # fails, the next run finds whatever is left. A row that was never
+        # given a workspace (see the migration) is not touched.
+        left_behind = (
+            "workspace_id IS NOT NULL AND workspace_id NOT IN (SELECT id FROM workspaces)"
+        )
+        for table in ("analyses", "batches"):
+            found = await self.rows(
+                f"SELECT json_object('n', count(*)) AS j FROM {table} WHERE {left_behind}"
+            )
+            passes = min(-(-found[0]["n"] // ORPHAN_CHUNK), ORPHAN_PASSES)
+            for _ in range(passes):
+                await self.execute(
+                    f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
+                    f"WHERE {left_behind} LIMIT {ORPHAN_CHUNK})"
+                )
+        return len(stale)
+
+    async def scheduled(self, controller, env=None, ctx=None):
+        """Cron trigger (see wrangler.jsonc)."""
+        removed = await self.purge()
+        print(f"purge: {removed} untouched workspace(s) considered")
 
     # -- storage helpers ---------------------------------------------------
 
@@ -286,7 +699,8 @@ class Default(WorkerEntrypoint):
         return [json.loads(r.j) for r in res.results]
 
     async def execute(self, sql, *args):
-        await self.env.DB.prepare(sql).bind(*args).run()
+        stmt = self.env.DB.prepare(sql)
+        await (stmt.bind(*args) if args else stmt).run()
 
     async def body(self, request):
         text = await request.text()
@@ -300,15 +714,16 @@ class Default(WorkerEntrypoint):
             raise AnalysisError("request body must be a JSON object")
         return data
 
-    async def record(self, aid):
-        found = await self.rows(FULL_RECORD_SQL, aid)
+    async def record(self, aid, w):
+        """A stored analysis of workspace `w`, by its id or its sample's id."""
+        found = await self.rows(FULL_RECORD_SQL, aid, w)
         if not found:
             raise NotFound
         return found[0]
 
     # -- routes ------------------------------------------------------------
 
-    async def status(self):
+    async def status(self, session):
         tiles = await self.env.DB.prepare(
             "SELECT dataset, layer, count(*) AS tiles FROM raster_tiles "
             "GROUP BY dataset, layer"
@@ -317,8 +732,11 @@ class Default(WorkerEntrypoint):
             "SELECT (SELECT count(*) FROM counties) AS counties, "
             "(SELECT count(DISTINCT geoid) FROM county_population) AS with_population"
         ).first()
+        # Reported, never made: opening the page alone creates nothing.
+        workspace = await self.enter(session)
         return {
             "ok": True,
+            "workspace": _public(workspace) if workspace else None,
             "active": {
                 "roads": self.env.ROADS_DATASET,
                 "counties": self.env.COUNTIES_DATASET,
@@ -331,11 +749,14 @@ class Default(WorkerEntrypoint):
             "counties_with_population": counts.with_population,
         }
 
-    async def create_analysis(self, data):
+    async def create_analysis(self, data, session):
+        w = session.workspace["id"]
         params = parse_params(data)
         result, area = await self.compute(params)
+        await self.mark_changed(session)
         row = {
             "id": _new_id(),
+            "workspace_id": w,
             "batch_id": None,
             "seq": 0,
             "created_at": _now(),
@@ -343,29 +764,34 @@ class Default(WorkerEntrypoint):
             **_stored_fields(result, area),
         }
         await self.execute(INSERT_SQL, json.dumps([row]))
-        return await self.record(row["id"])
+        return await self.record(row["id"], w)
 
-    async def list_analyses(self):
+    async def list_analyses(self, w):
         return await self.rows(
-            RECORD_SQL
-            + f"WHERE batch_id IS NULL ORDER BY created_at DESC, id LIMIT {LIST_LIMIT}"
+            RECORD_SQL + "WHERE workspace_id = ?1 AND batch_id IS NULL "
+            f"ORDER BY created_at DESC, id LIMIT {LIST_LIMIT}",
+            w,
         )
 
-    async def area(self, aid):
+    async def area(self, aid, w):
         found = await self.rows(
             "SELECT json_object('h', hex(area), 'radius_m', radius_m) AS j "
-            "FROM analyses WHERE id = ?1 AND area IS NOT NULL",
+            f"FROM analyses WHERE id = {OWN_ANALYSIS} AND area IS NOT NULL",
             aid,
+            w,
         )
         if not found:
             raise NotFound
         stored = ar.decode(bytes.fromhex(found[0]["h"]))
         return ar.to_geojson(stored, found[0]["radius_m"])
 
-    async def run_analysis(self, aid):
-        record = await self.record(aid)
+    async def run_analysis(self, aid, session):
+        w = session.workspace["id"]
+        record = await self.record(aid, w)
+        aid = record["id"]
         if record["status"] == "done":
             return record
+        await self.mark_changed(session)
         try:
             result, area = await self.compute(parse_params(record["request"]))
             fields = _stored_fields(result, area)
@@ -374,9 +800,10 @@ class Default(WorkerEntrypoint):
             # is a result for that row, not a failure of the request.
             fields = {"status": "failed", "error": str(exc), "completed_at": _now()}
         await self.execute(FINISH_SQL, aid, json.dumps(fields))
-        return await self.record(aid)
+        return await self.record(aid, w)
 
-    async def create_batch(self, data):
+    async def create_batch(self, data, session):
+        w = session.workspace["id"]
         defaults = parse_params({**data, "lat": 0, "lon": 0, "label": ""})
         csv_text = data.get("csv")
         if not isinstance(csv_text, str):
@@ -385,9 +812,11 @@ class Default(WorkerEntrypoint):
         created = _now()
         label = str(data.get("label") or "").strip() or f"Batch {created[:10]}"
         batch_id = _new_id()
+        await self.mark_changed(session)
         rows = [
             {
                 "id": _new_id(),
+                "workspace_id": w,
                 "batch_id": batch_id,
                 "seq": seq,
                 "status": "pending",
@@ -397,27 +826,35 @@ class Default(WorkerEntrypoint):
             for seq, site in enumerate(sites)
         ]
         await self.execute(
-            "INSERT INTO batches (id, label, created_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO batches (id, workspace_id, label, created_at) "
+            "VALUES (?1, ?2, ?3, ?4)",
             batch_id,
+            w,
             label[:120],
             created,
         )
         await self.execute(INSERT_SQL, json.dumps(rows))
-        return await self.batch(batch_id)
+        return await self.batch(batch_id, w)
 
-    async def list_batches(self):
+    async def list_batches(self, w):
         return await self.rows(
-            BATCHES_SQL
-            + f"GROUP BY b.id ORDER BY b.created_at DESC, b.id LIMIT {LIST_LIMIT}"
+            BATCHES_SQL + "WHERE b.workspace_id = ?1 "
+            f"GROUP BY b.id ORDER BY b.created_at DESC, b.id LIMIT {LIST_LIMIT}",
+            w,
         )
 
-    async def batch(self, bid):
-        found = await self.rows(BATCHES_SQL + "WHERE b.id = ?1 GROUP BY b.id", bid)
+    async def batch(self, bid, w):
+        """A batch of workspace `w` and its rows, by its id or its sample's id."""
+        found = await self.rows(
+            BATCHES_SQL + f"WHERE b.id = {OWN_BATCH} GROUP BY b.id", bid, w
+        )
         if not found:
             raise NotFound
         batch = found[0]
         batch["analyses"] = await self.rows(
-            RECORD_SQL + "WHERE batch_id = ?1 ORDER BY seq", bid
+            RECORD_SQL + "WHERE batch_id = ?1 AND workspace_id = ?2 ORDER BY seq",
+            batch["id"],
+            w,
         )
         return batch
 
@@ -521,7 +958,7 @@ class Default(WorkerEntrypoint):
 
     # -- detailed results --------------------------------------------------
 
-    async def request_details(self, records):
+    async def request_details(self, records, session):
         """Queue a detailed result for each finished record that has none.
 
         Records already queued, running or done are left alone, except a
@@ -543,6 +980,7 @@ class Default(WorkerEntrypoint):
             ):
                 wanted.append(record["id"])
         if wanted:
+            await self.mark_changed(session)
             await self.execute(DETAIL_QUEUED_SQL, json.dumps(wanted), _now())
             for i in range(0, len(wanted), QUEUE_SEND_LIMIT):
                 await self.env.DETAIL_QUEUE.sendBatch(
@@ -557,8 +995,8 @@ class Default(WorkerEntrypoint):
         )
         return {"queued": len(wanted), "analyses": found}
 
-    async def detail_file(self, aid):
-        record = await self.record(aid)
+    async def detail_file(self, record):
+        aid = record["id"]
         d = record["detail"]
         if d is None:
             raise Conflict(
@@ -573,7 +1011,7 @@ class Default(WorkerEntrypoint):
             raise NotFound
         stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in record["request"]["label"])
         filename = f"{stem or aid}-detail.geojson"
-        return Response(
+        return Reply(
             obj.body,
             headers={
                 "content-type": "application/geo+json",
@@ -597,7 +1035,7 @@ class Default(WorkerEntrypoint):
         Uses the datasets the stored result was computed from, so the file
         matches the report even if the Worker has since moved to new data.
         """
-        found = await self.rows(FULL_RECORD_SQL, aid)
+        found = await self.rows(QUEUED_RECORD_SQL, aid)
         if not found:
             return  # deleted while it waited in the queue
         record = found[0]
