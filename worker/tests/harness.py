@@ -177,10 +177,14 @@ def start():
 
 class Client:
     """One caller of the Worker. It keeps the cookie it is given, as a
-    browser does, and sends it back."""
+    browser does, and sends it back.
 
-    def __init__(self, worker, env):
-        self.worker, self.env = worker, env
+    Like the map page, it asks for its workspace before its first request
+    that needs one (`page=False` leaves that out, as a bare client would).
+    """
+
+    def __init__(self, worker, env, page=True):
+        self.worker, self.env, self.page = worker, env, page
         self.cookie = None  # "name=value", as sent in the Cookie header
         self.set_cookie = None  # the last Set-Cookie header received, whole
 
@@ -189,6 +193,9 @@ class Client:
             return json.dumps(body)
 
         sent = {k.lower(): v for k, v in (headers or {}).items()}
+        stored = path.startswith(("/api/analyses", "/api/batches", "/api/workspace/key"))
+        if self.page and stored and self.cookie is None and "authorization" not in sent:
+            self.call("GET", "/api/workspace")
         if self.cookie and "cookie" not in sent:
             sent["cookie"] = self.cookie
         request = SimpleNamespace(
@@ -207,9 +214,9 @@ class Harness(Client):
         env = make_env()
         super().__init__(entry.Default(None, env), env)
 
-    def browser(self):
+    def browser(self, page=True):
         """Another caller of the same Worker, with no cookie yet."""
-        return Client(self.worker, self.env)
+        return Client(self.worker, self.env, page)
 
     def deliver(self, attempts=1):
         """Run the queue consumer on everything sent so far."""

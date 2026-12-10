@@ -51,12 +51,15 @@ batches. Nothing stored in one workspace can be listed, read, run, changed
 or deleted from another; a row of another workspace answers "not found",
 exactly as a row that does not exist.
 
-- **How a caller is recognised.** The first request that needs a workspace
-  makes one and hands back a random key. The map page gets it as a cookie
+- **How a caller is recognised.** A caller asks for a workspace once and is
+  handed a random key. The map page asks with `GET /api/workspace` before
+  its first request that needs one, and gets the key as a cookie
   (`rb_workspace`, `HttpOnly`, `SameSite=Lax`, `Secure`) that page scripts
-  cannot read; the command-line client and other programs send it as
-  `Authorization: Bearer <key>`. The database keeps only the SHA-256 of the
-  key (`workspaces.key_hash`).
+  cannot read. The command-line client and other programs ask with
+  `POST /api/workspace` and send the key as `Authorization: Bearer <key>`.
+  The database keeps only the SHA-256 of the key (`workspaces.key_hash`).
+  Without a workspace, the routes under `/api/analyses` and `/api/batches`
+  answer 401; none of them makes one.
 - **The key is the whole of the access.** Whoever has it has the workspace,
   and a workspace whose key is lost cannot be recovered. The map page shows
   the key on request ("Your workspace", "Copy workspace key") and can switch
@@ -99,9 +102,10 @@ workspace. When one tab switches to another key the others reload, and the
 Worker refuses any request from a page that is still showing the workspace
 the browser has left (the page names it in `X-RB-Workspace`; the answer is
 409 with `workspace_changed`), so nothing is saved into a workspace the page
-is not showing. For a page, only two requests set the cookie: asking for the
+is not showing. Only two requests ever set the cookie: asking for the
 workspace (`GET /api/workspace`, which also renews it) and switching. The
-page sends those one at a time across all its tabs, so an answer that
+page sends those one at a time across all its tabs, and nothing else it
+does (scripts, download links) can set the cookie, so an answer that
 arrives late cannot put back a workspace the browser has left.
 
 A new workspace's copy of the sample data is taken so that a batch arrives

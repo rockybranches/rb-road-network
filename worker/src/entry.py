@@ -52,8 +52,10 @@ Workspaces
   There are no accounts. A workspace is identified by a random key (see
   rbnet/workspace.py): the map page holds it in an HttpOnly cookie, the
   command-line client sends `Authorization: Bearer <key>`. A browser with no
-  key, or one that is not known, is given a new workspace by the first
-  request that needs one; an unknown bearer key is refused with 401.
+  key, or one that is not known, is given a new workspace when it asks for
+  its workspace (GET /api/workspace), and nowhere else: every other route
+  under /api/analyses and /api/batches answers 401 to a caller without one.
+  An unknown bearer key is refused with 401 as well.
 
   A new workspace starts with a copy of the rows of the workspace 'sample'.
   A copy is a separate row with its own id, and carries the id of the row
@@ -68,12 +70,12 @@ Workspaces
   and a request that names a workspace other than the caller's is refused
   with 409 and `workspace_changed`, before it reads or stores anything.
 
-  For the same reason the page's cookie is set in only two places, which
-  the page calls one at a time under a lock shared by its tabs:
-  GET /api/workspace (which makes a workspace if need be, and renews the
-  cookie) and POST /api/workspace/switch. No other answer to a page that
-  names its workspace sets the cookie, so none can arrive late and undo a
-  switch.
+  For the same reason the cookie is set in only two places, which the page
+  calls one at a time under a lock shared by its tabs: GET /api/workspace
+  (which makes a workspace if need be, and renews the cookie) and
+  POST /api/workspace/switch. No other route sets it, whether the page
+  calls it through a script, a download link or the address bar, so no
+  answer can arrive late and undo a switch.
 
   The first three routes above read no stored rows and need no workspace.
   `scheduled` removes workspaces that never did anything (see `purge`).
@@ -418,13 +420,20 @@ class Default(WorkerEntrypoint):
         ):
             raise NotFound
         #
-        # A page that names the workspace it is showing must be in it. If
-        # its cookie opens another, or none any more, it is sent back to
-        # start afresh rather than quietly given a new workspace here.
+        # Only asking for the workspace makes one. A page that names the
+        # workspace it is showing must be in it: if its cookie opens
+        # another, or none any more, it is sent back to start afresh.
         showing = session.header("x-rb-workspace")
-        found = await self.enter(session, create=not showing)
-        if found is None or (showing and showing != found["id"]):
+        asking = (method, parts) == ("GET", ["workspace"])
+        found = await self.enter(session, create=asking and not showing)
+        if showing and (found is None or showing != found["id"]):
             raise WorkspaceChanged
+        if found is None:
+            raise Refused(
+                "no workspace: ask for one with GET /api/workspace (the map page "
+                "does), or send a workspace key",
+                401,
+            )
         w = found["id"]
         match (method, parts):
             case ("GET", ["workspace"]):
@@ -544,11 +553,12 @@ class Default(WorkerEntrypoint):
             await self.execute(DROP_ROWS_WITHOUT_BATCH_SQL, wid)
         return {"id": wid, "created_at": now, "last_seen_at": now, "changed_at": None}
 
-    async def enter(self, session, create=True):
+    async def enter(self, session, create=False):
         """The caller's workspace, looked up once per request.
 
-        A browser without a known key is given a new workspace, unless
-        `create` is false; then the answer is None.
+        A browser without a known key is given a new workspace if `create`
+        is true (only GET /api/workspace asks for that); otherwise the
+        answer is None.
         """
         if session.workspace is not None:
             return session.workspace
@@ -703,7 +713,7 @@ class Default(WorkerEntrypoint):
             "(SELECT count(DISTINCT geoid) FROM county_population) AS with_population"
         ).first()
         # Reported, never made: opening the page alone creates nothing.
-        workspace = await self.enter(session, create=False)
+        workspace = await self.enter(session)
         return {
             "ok": True,
             "workspace": _public(workspace) if workspace else None,

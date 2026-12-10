@@ -1,8 +1,8 @@
 -- Workspaces: every analysis and batch belongs to exactly one.
 --
 -- A workspace is one user's private set of analyses and batches. The Worker
--- creates one the first time a browser or the command-line client needs it
--- and hands back a random key (see src/rbnet/workspace.py). Only the
+-- creates one when a browser or the command-line client asks for it, and
+-- hands back a random key (see src/rbnet/workspace.py). Only the
 -- SHA-256 of the key is stored here, so reading this table does not give
 -- access to anyone's workspace.
 --

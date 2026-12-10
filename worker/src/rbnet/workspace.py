@@ -1,7 +1,7 @@
 """Workspaces: who a request belongs to, and what a new one starts with.
 
 The Worker has no accounts. A workspace is identified by a random key that
-the Worker makes up the first time a client needs one:
+the Worker makes up when a client asks for a workspace:
 
 - the map page keeps it in a cookie that page scripts cannot read;
 - the command-line client sends it as `Authorization: Bearer <key>`.

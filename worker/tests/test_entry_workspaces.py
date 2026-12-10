@@ -52,22 +52,24 @@ def _sample_data(h):
 # -- getting a workspace -----------------------------------------------------
 
 
-def test_first_request_gives_the_browser_a_workspace(h):
-    first = h.call("GET", "/api/analyses")
+def test_asking_for_its_workspace_gives_the_browser_one(h):
+    first = h.call("GET", "/api/workspace")
     assert first.status == 200
-    assert first.json() == {"analyses": []}
+    assert first.json()["sample"] is False
     cookie = first.headers["set-cookie"].split("; ")
     assert cookie[0].startswith("rb_workspace=rbw_")
     assert {"Path=/", "HttpOnly", "SameSite=Lax", "Secure"} <= set(cookie)
     assert first.headers["cache-control"] == "no-store"
     assert len(_workspaces(h)) == 1
+    assert h.call("GET", "/api/analyses").json() == {"analyses": []}
 
-    # It is the same workspace from then on, and the cookie is not sent again.
+    # It is the same workspace from then on, and no other answer sets the cookie.
     created = h.call("POST", "/api/analyses", start())
     assert created.status == 201
-    assert "set-cookie" not in created.headers
     assert created.json()["sample_id"] is None
+    assert "set-cookie" not in created.headers
     assert len(h.call("GET", "/api/analyses").json()["analyses"]) == 1
+    assert h.call("GET", "/api/workspace").json()["id"] == first.json()["id"]
     assert len(_workspaces(h)) == 1
 
 
@@ -80,37 +82,59 @@ def test_the_key_is_stored_only_as_its_hash(h):
 
 
 def test_routes_without_stored_rows_make_no_workspace(h):
+    bare = h.browser(page=False)  # nothing here asks for a workspace first
     point = start()
-    assert h.call("GET", "/api/status").json()["workspace"] is None
+    assert bare.call("GET", "/api/status").json()["workspace"] is None
     query = f"lat={point['lat']}&lon={point['lon']}&radius_m=2500"
-    assert h.call("GET", f"/api/analysis?{query}").status == 200
-    assert h.call("GET", f"/api/analysis.tex?{query}").status == 200
+    assert bare.call("GET", f"/api/analysis?{query}").status == 200
+    assert bare.call("GET", f"/api/analysis.tex?{query}").status == 200
     # Nor does a path that is not a route, or a method no route takes.
-    assert h.call("GET", "/api/nothing-here").status == 404
-    assert h.call("GET", "/elsewhere").status == 404
-    assert h.call("PUT", "/api/analyses", {}).status == 404
-    assert h.cookie is None
+    assert bare.call("GET", "/api/nothing-here").status == 404
+    assert bare.call("GET", "/elsewhere").status == 404
+    assert bare.call("PUT", "/api/analyses", {}).status == 404
+    assert bare.cookie is None
     assert _workspaces(h) == []
 
-    mine = h.call("GET", "/api/workspace").json()
+    mine = bare.call("GET", "/api/workspace").json()
     assert mine["sample"] is False
-    assert h.call("GET", "/api/status").json()["workspace"] == mine
+    assert bare.call("GET", "/api/status").json()["workspace"] == mine
+
+
+def test_only_asking_for_a_workspace_makes_one(h):
+    """A request for stored rows from a caller with no workspace is turned
+    away. It is not given a workspace, so it is not sent a cookie either: a
+    download link or a script that runs outside the page's lock can never
+    replace the browser's workspace."""
+    bare = h.browser(page=False)
+    for cookie in (None, "rb_workspace=rbw_" + "0" * 64, "rb_workspace=nonsense"):
+        bare.cookie = cookie
+        for method, path, body in [
+            ("GET", "/api/analyses", None),
+            ("POST", "/api/analyses", start()),
+            ("GET", "/api/analyses/abc", None),
+            ("GET", "/api/analyses/abc/area.geojson", None),
+            ("GET", "/api/analyses/abc/report.tex", None),
+            ("GET", "/api/analyses/abc/detail.geojson", None),
+            ("DELETE", "/api/analyses/abc", None),
+            ("GET", "/api/batches", None),
+            ("POST", "/api/batches", {"csv": _csv("A")}),
+            ("GET", "/api/batches/abc/summary.csv", None),
+            ("GET", "/api/workspace/key", None),
+        ]:
+            resp = bare.call(method, path, body)
+            assert resp.status == 401, (method, path, resp.body)
+            assert "no workspace" in resp.json()["error"]
+            assert "set-cookie" not in resp.headers
+    assert _workspaces(h) == []
+    assert h.sql("SELECT count(*) FROM analyses") == [(0,)]
 
 
 def test_a_cookie_nobody_issued_gets_a_new_workspace(h):
     made_up = "rbw_" + "0" * 64
-    resp = h.call("GET", "/api/analyses", headers={"cookie": f"rb_workspace={made_up}"})
+    resp = h.call("GET", "/api/workspace", headers={"cookie": f"rb_workspace={made_up}"})
     assert resp.status == 200
     # The browser is given a key of the Worker's choosing, not its own.
     assert h.cookie != f"rb_workspace={made_up}"
-    assert len(_workspaces(h)) == 1
-
-
-def test_an_error_still_hands_over_the_new_workspace(h):
-    resp = h.call("GET", "/api/analyses/doesnotexist")
-    assert resp.status == 404
-    assert "set-cookie" in resp.headers
-    h.call("GET", "/api/analyses")
     assert len(_workspaces(h)) == 1
 
 
@@ -553,11 +577,14 @@ def test_untouched_workspaces_are_removed_after_a_month(h):
     assert len(used.call("GET", "/api/analyses").json()["analyses"]) == 2
     assert len(recent.call("GET", "/api/analyses").json()["analyses"]) == 1
 
-    # The browser whose workspace went simply starts again from the sample.
-    again = looked.call("GET", "/api/analyses")
+    # The browser whose workspace went simply starts again from the sample,
+    # the next time its page asks for its workspace.
+    assert looked.call("GET", "/api/analyses").status == 401
+    again = looked.call("GET", "/api/workspace")
     assert "set-cookie" in again.headers
-    assert [a["request"]["label"] for a in again.json()["analyses"]] == ["Sample site"]
-    assert looked.call("GET", "/api/workspace").json()["id"] != looked_id
+    assert again.json()["id"] != looked_id
+    labels = [a["request"]["label"] for a in looked.call("GET", "/api/analyses").json()["analyses"]]
+    assert labels == ["Sample site"]
 
 
 def test_a_workspace_in_use_is_noted(h):
@@ -618,7 +645,7 @@ def test_a_page_whose_cookie_no_longer_opens_anything_is_sent_back_to_start(h):
     mine = {"x-rb-workspace": h.call("GET", "/api/workspace").json()["id"]}
     h.sql("DELETE FROM workspaces WHERE id <> 'sample'")
     for cookie in (h.cookie, None):
-        tab = h.browser()
+        tab = h.browser(page=False)
         tab.cookie = cookie
         resp = tab.call("POST", "/api/analyses", start(), headers=mine)
         assert resp.status == 409 and resp.json()["workspace_changed"] is True
@@ -713,21 +740,30 @@ def test_a_browser_whose_workspace_is_removed_mid_request_starts_afresh(h, monke
     h.sql("UPDATE workspaces SET last_seen_at = ?1 WHERE id = ?2", _days_ago(45), old_id)
     state = _purge_just_before_the_touch(h, monkeypatch)
 
-    created = h.call("POST", "/api/analyses", {**start(), "label": "After a long break"})
+    # The page names the workspace it is showing, as it does on every request.
+    lost = h.call(
+        "POST", "/api/analyses", {**start(), "label": "After a long break"},
+        headers={"x-rb-workspace": old_id},
+    )  # fmt: skip
     assert state["purged"]
-    assert created.status == 201
     assert h.sql("SELECT count(*) FROM workspaces WHERE id = ?1", old_id) == [(0,)]
-    # The analysis went into a new workspace that the browser now holds the
-    # key of, not into the one that had just been removed.
-    assert h.cookie != old_cookie
+    # Nothing was stored under the workspace that had just been removed, or
+    # anywhere else: the page is told to start afresh.
+    assert lost.status == 409 and lost.json()["workspace_changed"] is True
+    assert "set-cookie" not in lost.headers
+    assert h.sql("SELECT count(*) FROM analyses WHERE label = 'After a long break'") == [(0,)]
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = ?1", old_id) == [(0,)]
+
+    # Reloaded, it asks for its workspace, is given a new one, and carries on.
     new_id = h.call("GET", "/api/workspace").json()["id"]
-    assert new_id != old_id
+    assert new_id != old_id and h.cookie != old_cookie
+    again = h.call(
+        "POST", "/api/analyses", {**start(), "label": "After a long break"},
+        headers={"x-rb-workspace": new_id},
+    )  # fmt: skip
+    assert again.status == 201
     labels = [a["request"]["label"] for a in h.call("GET", "/api/analyses").json()["analyses"]]
     assert sorted(labels) == ["After a long break", "Sample site"]
-    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = ?1", old_id) == [(0,)]
-    assert h.sql("SELECT DISTINCT workspace_id FROM analyses WHERE label = 'After a long break'") == [
-        (new_id,)
-    ]
 
 
 def test_a_bearer_key_whose_workspace_is_removed_mid_request_is_refused(h, monkeypatch):

@@ -18,9 +18,10 @@ function el(tag, props = {}, ...children) {
 }
 
 // Saved analyses and batches are kept in a workspace that is private to
-// this browser. The Worker makes one, and sets its cookie, on the first
-// request that needs it. That first request is sent alone, so that two
-// requests starting together cannot each be given a workspace.
+// this browser. The Worker makes one, and sets its cookie, when the page
+// asks for its workspace, which it does before the first request that
+// needs one. That request is sent alone, so that two requests starting
+// together cannot each be given a workspace.
 //
 // The cookie is shared by every tab, so the same holds between tabs: two
 // opened together would each be given a workspace, and the later answer
@@ -553,7 +554,7 @@ async function showAnalysis(record) {
   map.fitBounds(reference.getBounds(), { padding: [10, 10] });
   setAreaBounds(reference.getBounds());
 
-  const geojson = await fetch(`/api/analyses/${record.id}/area.geojson`).then((r) => r.json());
+  const geojson = await api(`/api/analyses/${record.id}/area.geojson`);
   if (current === record) {
     drawArea(geojson, [result.start.lat, result.start.lon]);
     pin.bringToFront();
