@@ -43,11 +43,12 @@ class RecordLines:
 def without_blank_lines(fp):
     """Return the file's CSV records without its blank lines.
 
-    polars reads an empty or whitespace-only line as a row of nulls, which
-    would be saved back as a row of zeros. The csv module splits the file
-    into records, so a blank line inside a quoted field stays part of that
-    field, and a literal quote in an unquoted cell is kept as text. Each
-    record is written back out with standard quoting for polars to read.
+    polars reads a line that is empty or holds only spaces and tabs as a row
+    of nulls, which would be saved back as a row of zeros. The csv module
+    splits the file into records, so a blank line inside a quoted field
+    stays part of that field, and a literal quote in an unquoted cell is
+    kept as text. Each record is written back out with standard quoting for
+    polars to read.
     """
     kept = io.BytesIO()
     text = io.TextIOWrapper(kept, encoding='utf-8', newline='')
@@ -55,7 +56,9 @@ def without_blank_lines(fp):
     with open(fp, newline='', encoding='utf-8-sig') as f:
         lines = RecordLines(f)
         for record in csv.reader(lines):
-            is_blank = not ''.join(lines.current).strip()
+            # pandas skips a line holding only spaces and tabs; any other
+            # whitespace (a non-breaking space, say) is a value.
+            is_blank = not ''.join(lines.current).strip(' \t\r\n')
             lines.current.clear()
             if not is_blank:
                 writer.writerow(record)
