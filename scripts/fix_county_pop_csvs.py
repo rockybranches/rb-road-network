@@ -1,3 +1,4 @@
+import csv
 import io
 import os
 import polars as pl
@@ -8,10 +9,11 @@ import polars as pl
 rb_data_path = os.getenv('RB_DATA')
 cpop_path = os.path.join(rb_data_path, 'county_pop')
 
-# Cell values treated as missing, besides empty cells (the markers
-# pandas.read_csv treats as missing by default).
+# Cell values treated as missing (the markers pandas.read_csv treats as
+# missing by default). The empty string is listed so that a quoted empty
+# cell ("") is missing too, like an unquoted one.
 MISSING_VALUES = [
-    '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan',
+    '', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan',
     '1.#IND', '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None',
     'n/a', 'nan', 'null',
 ]
@@ -22,21 +24,43 @@ def list_csv_files():
     return fpaths
 
 
+class RecordLines:
+    """Iterate over a file's lines, keeping the lines of the current record."""
+
+    def __init__(self, lines):
+        self._lines = lines
+        self.current = []
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = next(self._lines)
+        self.current.append(line)
+        return line
+
+
 def without_blank_lines(fp):
-    """Return the file's contents without its blank lines.
+    """Return the file's CSV records without its blank lines.
 
     polars reads an empty or whitespace-only line as a row of nulls, which
-    would be saved back as a row of zeros. A blank line inside a quoted
-    field is part of that field's text and is kept.
+    would be saved back as a row of zeros. The csv module splits the file
+    into records, so a blank line inside a quoted field stays part of that
+    field, and a literal quote in an unquoted cell is kept as text. Each
+    record is written back out with standard quoting for polars to read.
     """
     kept = io.BytesIO()
-    in_quotes = False
-    with open(fp, 'rb') as f:
-        for line in f:
-            if in_quotes or line.strip():
-                kept.write(line)
-            if line.count(b'"') % 2:
-                in_quotes = not in_quotes
+    text = io.TextIOWrapper(kept, encoding='utf-8', newline='')
+    writer = csv.writer(text, lineterminator='\n')
+    with open(fp, newline='', encoding='utf-8-sig') as f:
+        lines = RecordLines(f)
+        for record in csv.reader(lines):
+            is_blank = not ''.join(lines.current).strip()
+            lines.current.clear()
+            if not is_blank:
+                writer.writerow(record)
+    text.flush()
+    text.detach()
     kept.seek(0)
     return kept
 
