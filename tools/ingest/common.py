@@ -24,6 +24,30 @@ CONUS_STATES = {
 }  # fmt: skip
 
 
+def read_attribute_rows(shp_path, columns=None):
+    """Read a shapefile's attribute table (no geometry) as a list of dicts.
+
+    Values are plain Python scalars; a missing number comes back as NaN or
+    None, which `is_missing` recognises. Needs pyogrio but no dataframe
+    library.
+    """
+    import pyogrio.raw  # local import: most of the ingest logic needs no GIS stack
+
+    meta, _, _, field_data = pyogrio.raw.read(
+        shp_path, read_geometry=False, columns=columns
+    )
+    names = list(meta["fields"])
+    return [
+        dict(zip(names, values))
+        for values in zip(*(column.tolist() for column in field_data))
+    ]
+
+
+def is_missing(value):
+    """True for None and NaN."""
+    return value is None or value != value
+
+
 def sql_text(value):
     """Render a Python value as a SQL literal."""
     if value is None:

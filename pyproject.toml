@@ -26,7 +26,9 @@ scripts = [
     "jupyter>=1.1.1",
     "matplotlib>=3.10.8",
     "openpyxl>=3.1.5",
+    # DownloadOSMshps.py joins GeoDataFrames with pandas.concat
     "pandas>=2.3.3",
+    "polars>=1.0.0",
     "pyproj>=3.7.2",
     "python-dotenv>=1.2.1",
     "requests>=2.32.5",
