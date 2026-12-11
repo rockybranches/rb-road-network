@@ -24,7 +24,7 @@ if __name__=='__main__':
     df = pl.DataFrame(
         rows, schema={f"column_{i}": pl.String for i in range(len(header))}, orient="row"
     )
-    with open(fname_out, "w", newline="") as fp:
+    with open(fname_out, "w", newline="", encoding="utf-8") as fp:
         csv.writer(fp, lineterminator="\n").writerow(header)
         fp.write(df.write_csv(include_header=False))
     print(f'...saved to {fname_out}\n')
