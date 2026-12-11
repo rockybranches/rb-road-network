@@ -45,7 +45,7 @@ def load_fix_dfs():
     fpaths = list_csv_files()
     for fp in fpaths:
         print(f'loading {fp}...')
-        df = pl.read_csv(fp, infer_schema=False, null_values=MISSING_VALUES)
+        df = pl.read_csv(fp, infer_schema_length=0, null_values=MISSING_VALUES)
         df = fix_df(df)
         df.write_csv(fp)
         print('...fixed and saved.')

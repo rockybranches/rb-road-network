@@ -26,5 +26,5 @@ if __name__=='__main__':
     )
     with open(fname_out, "w", newline="") as fp:
         csv.writer(fp, lineterminator="\n").writerow(header)
-        df.write_csv(fp, include_header=False)
+        fp.write(df.write_csv(include_header=False))
     print(f'...saved to {fname_out}\n')
