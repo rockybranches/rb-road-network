@@ -24,10 +24,15 @@ def list_csv_files():
 def fix_df(df):
     """Clean one county population table that was read as all-text columns.
 
-    Drops columns with a blank header, fills missing cells with 0 and turns
-    the year columns into whole numbers (fractions are cut off).
+    Drops columns with a blank header (polars names repeats of one
+    '_duplicated_N'; files saved by pandas have them as 'Unnamed: N'), fills
+    missing cells with 0 and turns the year columns into whole numbers
+    (fractions are cut off).
     """
-    df = df.select([c for c in df.columns if c.strip() and not c.startswith('_duplicated_')])
+    df = df.select([
+        c for c in df.columns
+        if c.strip() and not c.startswith('_duplicated_') and 'Unnamed:' not in c
+    ])
     rcols = [k for k in df.columns if '20' in k]
     df = df.with_columns(pl.all().fill_null('0'))
     df = df.with_columns(
