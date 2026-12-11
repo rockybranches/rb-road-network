@@ -877,14 +877,64 @@ $("#batch-form").addEventListener("submit", async (event) => {
 
 // ---------------------------------------------------------- workspace
 
+// Whether this page's workspace belongs to a Rocky Branches account (a
+// tenant's), which changes what its key buttons do.
+let tenantWorkspace = false;
+
 function showWorkspace(workspace) {
   workspaceId = workspace ? workspace.id : null;
   $("#workspace-id").textContent = workspace
     ? workspace.sample
       ? "the sample data"
-      : workspace.id
+      : workspace.tenant
+        ? "your account's"
+        : workspace.id
     : "not started yet";
   $("#workspace-sample").hidden = !(workspace && workspace.sample);
+  tenantWorkspace = Boolean(workspace && workspace.tenant && !workspace.sample);
+  $("#workspace-hint-guest").hidden = tenantWorkspace;
+  $("#workspace-hint-tenant").hidden = !tenantWorkspace;
+  $("#workspace-form-guest").hidden = tenantWorkspace;
+  $("#workspace-form-tenant").hidden = !tenantWorkspace;
+  $("#workspace-copy-key").textContent = copyKeyLabel();
+  if (workspace) {
+    showAccount({
+      email: workspace.account && workspace.account.email,
+      loginUrl: workspace.login_url,
+      platformUrl: workspace.platform_url,
+    });
+  }
+}
+
+const copyKeyLabel = () => (tenantWorkspace ? "Copy a new command-line key" : "Copy workspace key");
+
+// rockybranches-auth only sends people back to https pages of
+// rockybranches.com; anywhere else (a local copy) the link just signs in.
+function signInUrl(loginUrl) {
+  const ours =
+    location.protocol === "https:" &&
+    (location.hostname === "rockybranches.com" || location.hostname.endsWith(".rockybranches.com"));
+  return ours ? `${loginUrl}/?redirect=${encodeURIComponent(location.href)}` : `${loginUrl}/`;
+}
+
+// Who is signed in, from the status or the workspace. `access` is the
+// platform's word on this service, when the status gives it.
+function showAccount({ email, access, loginUrl, platformUrl, problem }) {
+  const signedIn = Boolean(email);
+  $("#account-signed-in").hidden = !signedIn;
+  $("#account-signed-out").hidden = signedIn || Boolean(problem);
+  $("#account-sign-in-row").hidden = signedIn || Boolean(problem);
+  if (signedIn) $("#account-email").textContent = email;
+  if (platformUrl) $("#account-link").href = platformUrl;
+  if (loginUrl) $("#account-sign-in").href = signInUrl(loginUrl);
+  let warning = problem || "";
+  if (signedIn && access && access !== "active") {
+    warning =
+      access === "revoked"
+        ? "Your access to rb-road-network was removed on the Rocky Branches platform, so nothing can be saved here. Your saved work is kept."
+        : "Your Rocky Branches account doesn't have rb-road-network yet, so nothing can be saved here. You can ask for it on the platform's Services page.";
+  }
+  showError($("#account-problem"), warning);
 }
 
 // Copy text that is still on its way (a promise). Safari lets a page write to
@@ -915,12 +965,17 @@ $("#workspace-copy-key").addEventListener("click", async (event) => {
   field.value = "";
   const key = (async () => {
     await ensureWorkspace();
-    return (await api("/api/workspace/key")).key;
+    // A tenant's workspace has no browser key: each press makes a new
+    // command-line key, and the one before stops working.
+    const made = tenantWorkspace
+      ? await api("/api/workspace/key", { method: "POST" })
+      : await api("/api/workspace/key");
+    return made.key;
   })();
   try {
     await copyWhenReady(key);
     button.textContent = "Copied. Keep it private";
-    setTimeout(() => (button.textContent = "Copy workspace key"), 2500);
+    setTimeout(() => (button.textContent = copyKeyLabel()), 2500);
   } catch (error) {
     // Either there is no key to copy, or the browser would not copy it. In
     // the second case the key is shown, so that it can still be taken along.
@@ -981,6 +1036,13 @@ api("/api/status")
       `Roads ${status.active.roads} · counties ${status.active.counties}`;
     // Shown if this browser already has a workspace; looking makes none.
     if (!workspaceReady) showWorkspace(status.workspace);
+    showAccount({
+      email: status.account && status.account.email,
+      access: status.account && status.account.access,
+      loginUrl: status.login_url,
+      platformUrl: status.platform_url,
+      problem: status.account_problem,
+    });
   })
   .catch(() => {
     $("#datasets").textContent = "The data service is not responding.";

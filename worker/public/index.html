@@ -131,13 +131,29 @@
 
     <footer id="workspace">
       <h2>Your workspace</h2>
+      <div id="account">
+        <p id="account-signed-in" hidden>Signed in as <strong id="account-email"></strong>.
+          Your saved work belongs to your Rocky Branches account and opens wherever you sign
+          in. <a id="account-link" href="https://app.rockybranches.com">Your account</a></p>
+        <p id="account-signed-out" hidden>Sign in with your Rocky Branches account to keep
+          your work in one place, on every device. Until then it stays in this browser, and
+          it moves into your account when you sign in.</p>
+        <div class="actions" id="account-sign-in-row" hidden>
+          <a id="account-sign-in" class="button primary" href="https://login.rockybranches.com/">Sign in</a>
+        </div>
+        <p id="account-problem" class="warning" role="alert" hidden></p>
+      </div>
       <p class="muted">Workspace: <span id="workspace-id">not started yet</span></p>
       <p id="workspace-sample" class="warning" hidden>You are editing the sample data. Every
         new workspace starts with a copy of what is saved here.</p>
-      <p class="hint">Saved analyses and batches are private to your workspace, which this
-        browser remembers. To open the same workspace in another browser or in the
-        command-line client, use its key. Anyone who has the key has the workspace, so treat
-        it like a password.</p>
+      <p class="hint" id="workspace-hint-guest">Saved analyses and batches are private to your
+        workspace, which this browser remembers. To open the same workspace in another browser
+        or in the command-line client, use its key. Anyone who has the key has the workspace,
+        so treat it like a password.</p>
+      <p class="hint" id="workspace-hint-tenant" hidden>To use your workspace from the
+        command-line client, make a key for it. A new key replaces the one before. Anyone who
+        has the key has your workspace, so treat it like a password. A key from another
+        browser moves that browser's saved work into your account.</p>
       <div class="actions">
         <button id="workspace-copy-key" type="button">Copy workspace key</button>
         <button id="workspace-switch" type="button">Use another key</button>
@@ -150,8 +166,10 @@
         <label>Workspace key
           <input name="key" type="password" autocomplete="off" spellcheck="false" required>
         </label>
-        <p class="hint">This browser will switch to that workspace. Copy this workspace's key
-          first if you want to come back to it.</p>
+        <p class="hint" id="workspace-form-guest">This browser will switch to that workspace.
+          Copy this workspace's key first if you want to come back to it.</p>
+        <p class="hint" id="workspace-form-tenant" hidden>That workspace's saved work will move
+          into your account, and the key will stop working.</p>
         <div class="actions">
           <button type="submit" class="primary">Switch workspace</button>
           <button id="workspace-cancel" type="button">Cancel</button>

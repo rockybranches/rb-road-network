@@ -96,6 +96,14 @@ def set_cookie(key, secure):
     return "; ".join(parts)
 
 
+def clear_cookie(secure):
+    """The Set-Cookie value that removes the workspace cookie."""
+    parts = [f"{COOKIE_NAME}=", "Path=/", "Max-Age=0", "HttpOnly", "SameSite=Lax"]
+    if secure:
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
 def is_https(url):
     return urlparse(url).scheme == "https"
 
