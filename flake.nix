@@ -66,6 +66,7 @@
             openpyxl
             pandas
             plotly
+            polars
             pyproj
             python-dotenv
             requests

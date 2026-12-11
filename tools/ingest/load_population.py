@@ -21,7 +21,7 @@ import json
 import sys
 from pathlib import Path
 
-from common import CONUS_STATES, write_inserts
+from common import CONUS_STATES, read_attribute_rows, write_inserts
 
 MIN_PREFIX = 8  # shortest truncated name accepted as a prefix match
 
@@ -131,23 +131,19 @@ def load(counties, csv_dir):
 
 
 def read_counties(shp_path):
-    import pyogrio  # local import: the matching logic above needs no GIS stack
-
-    df = pyogrio.read_dataframe(
-        shp_path,
-        read_geometry=False,
-        columns=["STATEFP", "GEOID", "COUNTYNS", "NAME", "NAMELSAD"],
+    rows = read_attribute_rows(
+        shp_path, columns=["STATEFP", "GEOID", "COUNTYNS", "NAME", "NAMELSAD"]
     )
     return [
         {
-            "geoid": int(r.GEOID),
-            "countyns": int(r.COUNTYNS),
-            "name": r.NAME,
-            "namelsad": r.NAMELSAD,
-            "stusps": CONUS_STATES[r.STATEFP],
+            "geoid": int(r["GEOID"]),
+            "countyns": int(r["COUNTYNS"]),
+            "name": r["NAME"],
+            "namelsad": r["NAMELSAD"],
+            "stusps": CONUS_STATES[r["STATEFP"]],
         }
-        for r in df.itertuples(index=False)
-        if r.STATEFP in CONUS_STATES
+        for r in rows
+        if r["STATEFP"] in CONUS_STATES
     ]
 
 
