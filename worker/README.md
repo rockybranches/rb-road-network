@@ -71,6 +71,15 @@ staff in its Admin area.
   never falls back to a guest workspace for someone who is signed in.
 - **Their workspace** is made the first time they arrive, with a copy of
   the sample data, and is never removed by the cleanup.
+- **Saving needs an account.** A visitor who is not signed in sees the
+  sample data, read-only, and can run analyses without saving them (the
+  map page then uses `POST /api/analysis`, which also returns the reachable
+  area). Anything that would store, change or delete is answered 401 with a
+  request to sign in, and no guest workspace is made. Guest workspaces made
+  before tenants open read-only until their browser signs in. Set the
+  variable `GUEST_WORKSPACES` to `"true"` to give visitors guest workspaces
+  they can save in, as before (do this in `.dev.vars` for a local
+  `pywrangler dev`, which has no platform to sign in with).
 - **Moving in.** When a browser that has a guest workspace signs in, the
   guest workspace's own work (what it ran and built, not its sample copies)
   moves into the tenant's workspace, under the same ids, so its links keep
@@ -85,12 +94,15 @@ staff in its Admin area.
 - **The sample.** A browser holding the `SAMPLE_WORKSPACE_KEY` keeps the
   sample workspace even when signed in, so the owner can still edit it.
 - **Without the binding** (a local `pywrangler dev`, or a copy deployed
-  elsewhere) nobody is a tenant and everyone gets a guest workspace.
+  elsewhere) nobody is a tenant, so nothing can be saved unless
+  `GUEST_WORKSPACES` is `"true"`.
 
 ## Workspaces
 
-Every visitor who is not signed in, and every client with a guest key, gets
-a **guest workspace**: a private set of analyses and batches. Tenants get a
+With `GUEST_WORKSPACES` set to `"true"`, every visitor who is not signed in,
+and every client with a guest key, gets a **guest workspace** they can save
+in: a private set of analyses and batches. By default guest workspaces are
+read-only (see [Tenants](#tenants)). Tenants get a
 workspace too (see [Tenants](#tenants)); everything below holds for both
 kinds, except where it says guest. Nothing stored in one workspace can be listed, read, run, changed
 or deleted from another; a row of another workspace answers "not found",
@@ -410,8 +422,10 @@ binding to rb-platform's `ServiceAccess` entrypoint. In this order:
    uv run pywrangler deploy
    ```
 
-- Existing guest workspaces stay as they are. Each one's own work moves into
-  an account the first time its browser signs in.
+- Existing guest workspaces become read-only. Each one's own work moves
+  into an account the first time its browser signs in. Command-line keys of
+  guest workspaces can read but not save; a signed-in customer makes a new
+  key on the map page.
 - The platform lists this service at `rb-road-network.rockybranches.com`
   (and `roads.` and `roadsrb.`). The Worker must be on a rockybranches.com
   address to receive the sign-in cookie; on `workers.dev` everyone is a

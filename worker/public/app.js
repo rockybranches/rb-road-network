@@ -442,6 +442,8 @@ function renderReport(report) {
 // asks for it and then checks back until it is ready.
 const DETAIL_POLL_MS = 5000;
 let detailTimer = null;
+// The download address of an unsaved result's area, made on the page.
+let areaBlobUrl = null;
 
 function renderDetail(record, detail) {
   clearTimeout(detailTimer);
@@ -510,7 +512,8 @@ async function showAnalysis(record) {
 
   $("#result-title").textContent = siteName(request);
   $("#result-meta").textContent =
-    `${fmt(request.radius_m / 1000, 1)} km by road · saved ${when(record.created_at)}` +
+    `${fmt(request.radius_m / 1000, 1)} km by road · ` +
+    (record.unsaved ? "not saved: sign in to save" : `saved ${when(record.created_at)}`) +
     (result.start.moved_to_nearest_road ? " · start moved to the nearest road" : "");
   $("#result-warnings").replaceChildren(...result.warnings.map((w) => el("li", {}, w)));
 
@@ -526,19 +529,43 @@ async function showAnalysis(record) {
   renderReport(report);
 
   const slug = siteName(request).replace(/[^\w.-]+/g, "_");
-  Object.assign($("#dl-tex"), { href: `/api/analyses/${record.id}/report.tex`, download: `${slug}.tex` });
-  Object.assign($("#dl-geojson"), {
-    href: `/api/analyses/${record.id}/area.geojson`,
-    download: `${slug}.geojson`,
-  });
+  if (areaBlobUrl) URL.revokeObjectURL(areaBlobUrl);
+  areaBlobUrl = null;
+  // An unsaved result has no address of its own: its area downloads from
+  // the page, and the LaTeX table, detailed result and link need it saved.
+  $("#dl-tex").hidden = Boolean(record.unsaved);
+  $("#copy-link").hidden = Boolean(record.unsaved);
+  $("#delete-analysis").hidden = Boolean(record.unsaved) || readOnly;
+  if (record.unsaved) {
+    areaBlobUrl = URL.createObjectURL(
+      new Blob([JSON.stringify(record.area)], { type: "application/geo+json" }),
+    );
+    Object.assign($("#dl-geojson"), { href: areaBlobUrl, download: `${slug}.geojson` });
+  } else {
+    Object.assign($("#dl-tex"), { href: `/api/analyses/${record.id}/report.tex`, download: `${slug}.tex` });
+    Object.assign($("#dl-geojson"), {
+      href: `/api/analyses/${record.id}/area.geojson`,
+      download: `${slug}.geojson`,
+    });
+  }
   renderDetail(record, record.detail);
+  // Building a detailed result saves it, so a visitor can only download one
+  // that is already built.
+  if (readOnly || record.unsaved) {
+    $("#detail-build").hidden = true;
+    if (!record.detail || record.detail.status !== "done") $("#detail-status").hidden = true;
+  }
   $("#copy-link").title = record.sample_id
     ? "A link to this sample. It opens each visitor's own copy."
     : "A link for you. It opens only in your workspace.";
   $("#result").hidden = false;
   showError($("#form-error"), "");
   selectTab("analyze");
-  if (location.hash !== `#a/${linkId(record)}`) history.replaceState(null, "", `#a/${linkId(record)}`);
+  if (record.unsaved) {
+    if (location.hash) history.replaceState(null, "", location.pathname);
+  } else if (location.hash !== `#a/${linkId(record)}`) {
+    history.replaceState(null, "", `#a/${linkId(record)}`);
+  }
 
   clearOverlay();
   setPin(result.start.lat, result.start.lon);
@@ -554,7 +581,7 @@ async function showAnalysis(record) {
   map.fitBounds(reference.getBounds(), { padding: [10, 10] });
   setAreaBounds(reference.getBounds());
 
-  const geojson = await api(`/api/analyses/${record.id}/area.geojson`);
+  const geojson = record.unsaved ? record.area : await api(`/api/analyses/${record.id}/area.geojson`);
   if (current === record) {
     drawArea(geojson, [result.start.lat, result.start.lon]);
     pin.bringToFront();
@@ -580,18 +607,31 @@ $("#analysis-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   button.textContent = "Running…";
   try {
-    const record = await api("/api/analyses", {
-      method: "POST",
-      body: {
-        label: form.elements.label.value.trim(),
-        lat: numberField(form, "lat", "Latitude"),
-        lon: numberField(form, "lon", "Longitude"),
-        radius_m: numberField(form, "radius_km", "Road distance") * 1000,
-        tons_per_person: numberField(form, "tons_per_person", "Tons per person"),
-        min_km2: numberField(form, "min_km2", "Minimum county area"),
-      },
-    });
-    await showAnalysis(record);
+    const body = {
+      label: form.elements.label.value.trim(),
+      lat: numberField(form, "lat", "Latitude"),
+      lon: numberField(form, "lon", "Longitude"),
+      radius_m: numberField(form, "radius_km", "Road distance") * 1000,
+      tons_per_person: numberField(form, "tons_per_person", "Tons per person"),
+      min_km2: numberField(form, "min_km2", "Minimum county area"),
+    };
+    await ensureWorkspace();
+    if (readOnly) {
+      // Not signed in: run it without saving, and show it all the same.
+      const { area, ...result } = await api("/api/analysis", { method: "POST", body });
+      await showAnalysis({
+        id: null,
+        unsaved: true,
+        request: result.request,
+        result,
+        area,
+        detail: null,
+        sample_id: null,
+        created_at: new Date().toISOString(),
+      });
+    } else {
+      await showAnalysis(await api("/api/analyses", { method: "POST", body }));
+    }
   } catch (error) {
     showError($("#form-error"), error.message);
   } finally {
@@ -880,6 +920,9 @@ $("#batch-form").addEventListener("submit", async (event) => {
 // Whether this page's workspace belongs to a Rocky Branches account (a
 // tenant's), which changes what its key buttons do.
 let tenantWorkspace = false;
+// Whether this page can only look: a visitor who is not signed in sees the
+// sample data and can run analyses, but saving needs an account.
+let readOnly = false;
 
 function showWorkspace(workspace) {
   workspaceId = workspace ? workspace.id : null;
@@ -892,6 +935,9 @@ function showWorkspace(workspace) {
     : "not started yet";
   $("#workspace-sample").hidden = !(workspace && workspace.sample);
   tenantWorkspace = Boolean(workspace && workspace.tenant && !workspace.sample);
+  readOnly = Boolean(workspace && workspace.read_only);
+  if (workspace && workspace.read_only) $("#workspace-id").textContent = "the sample data, to look at";
+  $("#workspace-copy-key").hidden = readOnly && !workspace.tenant;
   $("#workspace-hint-guest").hidden = tenantWorkspace;
   $("#workspace-hint-tenant").hidden = !tenantWorkspace;
   $("#workspace-form-guest").hidden = tenantWorkspace;

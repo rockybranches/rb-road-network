@@ -199,6 +199,9 @@ def make_env():
         DETAIL_QUEUE=FakeQueue(),
         DETAILS=FakeR2(),
         PLATFORM=FakePlatform(),
+        # The guest-workspace tests run with guests allowed; the tests of
+        # "sign in to save" (the default) turn it off.
+        GUEST_WORKSPACES="true",
     )
 
 

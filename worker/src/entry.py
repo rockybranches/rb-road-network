@@ -10,6 +10,9 @@ Routes
   GET    /api/status                      which datasets are loaded
   GET    /api/analysis                    run an analysis, do not store it
   GET    /api/analysis.tex                the same, as the legacy LaTeX table
+  POST   /api/analysis                    the same, with its reachable area,
+                                          for the map page of a visitor who
+                                          is not signed in
   GET    /api/workspace                   the caller's workspace (made if new)
   POST   /api/workspace                   make a new workspace, return its key
   GET    /api/workspace/key               the caller's workspace key
@@ -63,6 +66,13 @@ Workspaces
   never removed by `purge`. Its owner can make a command-line key for it
   (POST /api/workspace/key, which replaces the last one); the key opens it
   only while the platform still gives the owner access.
+
+  Saving needs a Rocky Branches account. A visitor who is not signed in
+  sees the sample data, read-only, and can run analyses without saving
+  them (POST /api/analysis); anything that would store, change or delete is
+  answered 401 with a request to sign in. Guest workspaces made before
+  this (and any that GUEST_WORKSPACES="true" allows) open read-only too,
+  until their browser signs in and their work moves into the account.
 
   A guest workspace belongs to whoever holds its random key (see
   rbnet/workspace.py): the map page holds it in an HttpOnly cookie, the
@@ -317,6 +327,17 @@ class Reply:
         self.body, self.status, self.headers = body, status, headers or {}
 
 
+# Routes that store, change or delete; a read-only workspace refuses them.
+def _writes(method, parts):
+    return method in ("POST", "DELETE") and parts[:1] in (["analyses"], ["batches"])
+
+
+SIGN_IN_TO_SAVE = (
+    "Sign in with your Rocky Branches account to save your work. Until then "
+    "you can run analyses and look at the sample data, but nothing is saved."
+)
+
+
 class Session:
     """Who is asking. The workspace is looked up, or made, by the first
     route that needs it (`Default.enter`), once per request."""
@@ -330,6 +351,7 @@ class Session:
         self.clear_cookie = False  # whether to remove the workspace cookie
         self.who = None  # the signed-in platform customer (tenant.py), if any
         self.who_known = False  # whether the platform has been asked
+        self.read_only = False  # a guest's or the sample's view: nothing stored
 
     def header(self, name):
         value = self.request.headers.get(name)
@@ -445,7 +467,16 @@ class Default(WorkerEntrypoint):
             case ("GET", ["analysis.tex"]):
                 result, _ = await self.compute(parse_params(query))
                 return _text(to_latex(result["report"]))
+            case ("POST", ["analysis"]):
+                result, area = await self.compute(parse_params(await self.body(request)))
+                return _json({**result, "area": ar.to_geojson(area, result["request"]["radius_m"])})
             case ("POST", ["workspace"]):
+                if not self.guests_allowed():
+                    raise Refused(
+                        "New workspaces belong to Rocky Branches accounts. Sign in on the "
+                        "map page and make a command-line key under Your workspace.",
+                        403,
+                    )
                 key = ws.new_key()
                 created = await self.create_workspace(key)
                 return _json({**self.described(session, created), "key": key}, 201)
@@ -477,6 +508,8 @@ class Default(WorkerEntrypoint):
                 401,
             )
         w = found["id"]
+        if session.read_only and _writes(method, parts):
+            raise Refused(SIGN_IN_TO_SAVE, 401)
         match (method, parts):
             case ("GET", ["workspace"]):
                 if session.by_cookie:
@@ -487,6 +520,8 @@ class Default(WorkerEntrypoint):
                     self.give_cookie(session, session.key)
                 return _json(self.described(session, session.workspace))
             case ("GET", ["workspace", "key"]):
+                if session.key is None and session.read_only:
+                    raise Refused(SIGN_IN_TO_SAVE, 401)
                 if session.key is None:
                     raise Conflict(
                         "This workspace belongs to your Rocky Branches account, so it has "
@@ -732,6 +767,9 @@ class Default(WorkerEntrypoint):
         mine = who is not None and workspace.get("tenant_id") == who["id"]
         return {
             **_public(workspace),
+            # Only someone who can change the sample is told they are in it.
+            "sample": workspace["id"] == ws.SAMPLE_ID and not session.read_only,
+            "read_only": session.read_only,
             "account": {"email": who["email"]} if mine else None,
             "tenant": workspace.get("tenant_id") is not None,
             **self.links(),
@@ -771,6 +809,7 @@ class Default(WorkerEntrypoint):
                 raise Refused("unknown workspace key", 401)
             await self.key_holder_may(found)
             key = bearer
+            session.read_only = self.guest_read_only(found)
         else:
             key = ws.cookie_key(session.header("cookie"))
             by_key = await self.find_workspace(key) if key else None
@@ -787,13 +826,19 @@ class Default(WorkerEntrypoint):
                 if found is not None:
                     # A browser can hold a tenant's command-line key too.
                     await self.key_holder_may(found)
+                    session.read_only = self.guest_read_only(found)
+                elif not self.guests_allowed():
+                    # Not signed in: the sample data, to look at only.
+                    found = (await self.rows(WORKSPACE + "WHERE id = ?1", ws.SAMPLE_ID))[0]
+                    session.read_only = True
+                    key = None
                 else:
                     if not create:
                         return None
                     key = ws.new_key()
                     found = await self.create_workspace(key)
                     self.give_cookie(session, key)
-        if _age_s(found["last_seen_at"]) > SEEN_EVERY_S:
+        if not session.read_only and _age_s(found["last_seen_at"]) > SEEN_EVERY_S:
             await self.execute(
                 "UPDATE workspaces SET last_seen_at = ?2 WHERE id = ?1", found["id"], _now()
             )
@@ -815,6 +860,20 @@ class Default(WorkerEntrypoint):
         session.workspace, session.key = found, key
         session.by_cookie = bearer is None and key is not None
         return found
+
+    def guests_allowed(self):
+        """Whether visitors who are not signed in get guest workspaces they
+        can save in (GUEST_WORKSPACES="true"). By default they don't: saving
+        needs a Rocky Branches account."""
+        return str(getattr(self.env, "GUEST_WORKSPACES", "") or "").lower() in ("true", "1", "yes")
+
+    def guest_read_only(self, workspace):
+        """A guest workspace can be looked at but not changed, unless guest
+        workspaces are allowed. Tenants' workspaces and the sample (opened
+        with its secret) are never read-only."""
+        if workspace.get("tenant_id") is not None or workspace["id"] == ws.SAMPLE_ID:
+            return False
+        return not self.guests_allowed()
 
     def give_cookie(self, session, key):
         session.cookie = ws.set_cookie(key, ws.is_https(session.request.url))

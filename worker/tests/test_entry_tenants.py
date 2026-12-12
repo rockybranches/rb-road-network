@@ -337,3 +337,108 @@ def test_the_cleanup_never_removes_a_tenants_workspace(h):
     asyncio.run(h.worker.scheduled(None, None, None))
     assert h.sql("SELECT count(*) FROM workspaces WHERE id = ?1", wid) == [(1,)]
     assert alice.call("GET", "/api/workspace").json()["id"] == wid
+
+
+# -- sign in to save (the default) --------------------------------------------------
+
+
+def _sign_in_to_save(h):
+    h.env.GUEST_WORKSPACES = None  # unset, as in wrangler.jsonc's default
+    return h
+
+
+def test_a_visitor_who_is_not_signed_in_sees_the_sample_read_only(h):
+    _, sample_aid, batch = _sample_data(h)
+    _sign_in_to_save(h)
+    visitor = h.browser()
+
+    mine = visitor.call("GET", "/api/workspace")
+    assert mine.status == 200
+    assert mine.json()["read_only"] is True
+    assert mine.json()["sample"] is False  # not told they are editing it
+    assert mine.json()["account"] is None
+    assert "set-cookie" not in mine.headers  # no guest workspace is made
+    assert h.sql("SELECT count(*) FROM workspaces WHERE id NOT IN ('sample')") == [(0,)]
+
+    assert _labels(visitor) == ["Sample site"]
+    assert visitor.call("GET", f"/api/analyses/{sample_aid}").status == 200
+    assert visitor.call("GET", f"/api/analyses/{sample_aid}/area.geojson").status == 200
+    assert visitor.call("GET", f"/api/batches/{batch['id']}").status == 200
+
+    for method, path, body in (
+        ("POST", "/api/analyses", start()),
+        ("POST", "/api/batches", {"csv": "site,lat,lon\n", "label": "x"}),
+        ("DELETE", f"/api/analyses/{sample_aid}", None),
+        ("POST", f"/api/analyses/{sample_aid}/detail", None),
+        ("POST", f"/api/analyses/{batch['analyses'][1]['id']}/run", None),
+        ("DELETE", f"/api/batches/{batch['id']}", None),
+        ("GET", "/api/workspace/key", None),
+    ):
+        refused = visitor.call(method, path, body)
+        assert refused.status == 401, path
+        assert "Sign in" in refused.json()["error"]
+    # The sample itself is untouched.
+    assert h.sql("SELECT count(*) FROM analyses WHERE workspace_id = 'sample'") == [(3,)]
+
+
+def test_a_visitor_can_still_run_an_analysis_without_saving_it(h):
+    _sign_in_to_save(h)
+    visitor = h.browser()
+    ran = visitor.call("POST", "/api/analysis", start())
+    assert ran.status == 200
+    body = ran.json()
+    assert body["request"]["label"] == "Columbus ext"
+    assert body["area"]["type"] == "FeatureCollection"
+    assert body["report"]["counties"]
+    assert h.sql("SELECT count(*) FROM analyses") == [(0,)]
+    # Like every change, it must come from this site's page.
+    assert visitor.call("POST", "/api/analysis", start(), headers={"origin": "https://evil.test"}).status == 403
+
+
+def test_new_guest_workspaces_are_not_made_and_old_ones_open_read_only(h):
+    # A browser that got a guest workspace before the switch to sign in to save.
+    browser = h.browser()
+    browser.call("POST", "/api/analyses", {**start(), "label": "Old guest work"})
+    key = browser.call("GET", "/api/workspace/key").json()["key"]
+    _sign_in_to_save(h)
+
+    assert h.browser(page=False).call("POST", "/api/workspace").status == 403
+    assert browser.call("GET", "/api/workspace").json()["read_only"] is True
+    assert _labels(browser) == ["Old guest work"]
+    assert browser.call("POST", "/api/analyses", start()).status == 401
+    cli = h.browser(page=False)
+    bearer = {"authorization": f"Bearer {key}"}
+    assert cli.call("GET", "/api/analyses", headers=bearer).status == 200
+    assert cli.call("POST", "/api/analyses", start(), headers=bearer).status == 401
+
+    # Signing in moves it into the account, where it can be changed.
+    browser.session = "alice"
+    assert browser.call("GET", "/api/workspace").json()["read_only"] is False
+    assert _labels(browser) == ["Old guest work"]
+    assert browser.call("POST", "/api/analyses", {**start(), "label": "New"}).status == 201
+
+
+def test_signed_in_customers_and_the_sample_owner_still_save(h):
+    _sign_in_to_save(h)
+    alice = _signed_in(h)
+    assert alice.call("POST", "/api/analyses", {**start(), "label": "Mine"}).status == 201
+    owner = _owner(h)
+    assert owner.call("GET", "/api/workspace").json()["sample"] is True
+    assert owner.call("POST", "/api/analyses", {**start(), "label": "Sample"}).status == 201
+
+
+def test_a_visitor_whose_page_shows_the_sample_starts_afresh_after_signing_in(h):
+    _sign_in_to_save(h)
+    visitor = h.browser()
+    assert visitor.call("GET", "/api/workspace").json()["id"] == "sample"
+    visitor.session = "alice"  # signed in from another tab
+    stale = visitor.call("GET", "/api/analyses", headers={"x-rb-workspace": "sample"})
+    assert stale.status == 409 and stale.json()["workspace_changed"] is True
+
+
+def test_the_status_shows_a_visitor_the_read_only_sample(h):
+    _sign_in_to_save(h)
+    status = h.browser().call("GET", "/api/status").json()
+    assert status["workspace"]["read_only"] is True
+    assert status["account"] is None
+    assert status["login_url"] == "https://login.rockybranches.com"

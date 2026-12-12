@@ -26,9 +26,9 @@
         }
     },
     // The Worker is public. Rocky Branches platform customers who are signed
-    // in get their own account's workspace on every device; anyone else gets
-    // a private guest workspace in their browser (see "Workspaces" in
-    // README.md). Preview addresses stay off.
+    // in save to their own account's workspace on every device; anyone else
+    // can run analyses and look at the sample data, but not save (see
+    // "Tenants" in README.md). Preview addresses stay off.
         "workers_dev": true,
     "preview_urls": false,
     // The map page. Files here are served directly; every other path,
@@ -53,7 +53,10 @@
 	    // Where visitors sign in, and the platform that decides who may use
 	    // this service (see "Tenants" in README.md).
 	    "LOGIN_URL": "https://login.rockybranches.com",
-	    "PLATFORM_URL": "https://app.rockybranches.com"
+	    "PLATFORM_URL": "https://app.rockybranches.com",
+	    // "true" gives visitors who are not signed in a guest workspace they
+	    // can save in, as before tenants. Off: saving needs an account.
+	    "GUEST_WORKSPACES": "false"
 	},
     // Who a signed-in visitor is, and whether they may use this service, is
     // asked of the Rocky Branches platform's ServiceAccess entrypoint (RPC).
