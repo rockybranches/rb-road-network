@@ -1,0 +1,6 @@
+# robots.txt for roads.rockybranches.com (RFC 9309)
+# The tool page is public; /api/ holds each browser's private workspace.
+
+User-agent: *
+Disallow: /api/
+Allow: /
