@@ -10,9 +10,13 @@ Routes
   GET    /api/status                      which datasets are loaded
   GET    /api/analysis                    run an analysis, do not store it
   GET    /api/analysis.tex                the same, as the legacy LaTeX table
+  POST   /api/analysis                    the same, with its reachable area,
+                                          for the map page of a visitor who
+                                          is not signed in
   GET    /api/workspace                   the caller's workspace (made if new)
   POST   /api/workspace                   make a new workspace, return its key
   GET    /api/workspace/key               the caller's workspace key
+  POST   /api/workspace/key               a new command-line key (tenants)
   POST   /api/workspace/switch            point this browser at another key
   POST   /api/analyses                    run an analysis and store it
   GET    /api/analyses                    recent stand-alone analyses
@@ -49,13 +53,43 @@ on DETAIL_QUEUE and returns at once, `queue` below runs the search again
 and writes the file to the DETAILS bucket, and the client polls the GET.
 
 Workspaces
-  There are no accounts. A workspace is identified by a random key (see
+  Every stored row belongs to one workspace, and there are two kinds.
+
+  A tenant's workspace belongs to a customer of the Rocky Branches platform
+  (app.rockybranches.com), whoever they are signed in as on any device: the
+  browser sends rockybranches-auth's rb_session cookie, and the Worker asks
+  the platform, over the PLATFORM service binding, who it belongs to and
+  whether that customer may use this service (see rbnet/tenant.py). Only
+  access "active" lets them in; if the platform cannot be asked, the request
+  is refused (503) rather than guessed at. A tenant's workspace is made the
+  first time they arrive, starts with a copy of the sample data, and is
+  never removed by `purge`. Its owner can make a command-line key for it
+  (POST /api/workspace/key, which replaces the last one); the key opens it
+  only while the platform still gives the owner access.
+
+  Saving needs a Rocky Branches account. A visitor who is not signed in
+  sees the sample data, read-only, and can run analyses without saving
+  them (POST /api/analysis); anything that would store, change or delete is
+  answered 401 with a request to sign in. Guest workspaces made before
+  this (and any that GUEST_WORKSPACES="true" allows) open read-only too,
+  until their browser signs in and their work moves into the account.
+
+  A guest workspace belongs to whoever holds its random key (see
   rbnet/workspace.py): the map page holds it in an HttpOnly cookie, the
-  command-line client sends `Authorization: Bearer <key>`. A browser with no
-  key, or one that is not known, is given a new workspace when it asks for
-  its workspace (GET /api/workspace), and nowhere else: every other route
-  under /api/analyses and /api/batches answers 401 to a caller without one.
-  An unknown bearer key is refused with 401 as well.
+  command-line client sends `Authorization: Bearer <key>`. A browser that is
+  not signed in, with no key or one that is not known, is given a new guest
+  workspace when it asks for its workspace (GET /api/workspace), and
+  nowhere else: every other route under /api/analyses and /api/batches
+  answers 401 to a caller without one. An unknown bearer key is refused with
+  401 as well. When a browser with a guest workspace signs in, its own work
+  (not its sample copies) moves into the tenant's workspace the next time
+  the page asks for its workspace, and the guest workspace is removed.
+  Switching to a guest key while signed in moves that workspace's work in
+  the same way.
+
+  A bearer key wins over a session, so the command-line client always uses
+  the workspace its key names. A browser holding the sample workspace's key
+  keeps the sample even when signed in, so the owner can still edit it.
 
   A new workspace starts with a copy of the rows of the workspace 'sample'.
   A copy is a separate row with its own id, and carries the id of the row
@@ -64,21 +98,23 @@ Workspaces
   everybody (the map page puts it in the links it makes). The sample workspace itself is opened
   only with the key in the SAMPLE_WORKSPACE_KEY secret, if that is set.
 
-  The cookie belongs to the whole browser, so a page can be left behind:
-  another tab switches workspace, and this one still shows the old one. The
-  map page therefore names the workspace it is showing in `X-RB-Workspace`,
-  and a request that names a workspace other than the caller's is refused
-  with 409 and `workspace_changed`, before it reads or stores anything.
+  The cookies belong to the whole browser, so a page can be left behind:
+  another tab switches workspace or signs in, and this one still shows the
+  old one. The map page therefore names the workspace it is showing in
+  `X-RB-Workspace`, and a request that names a workspace other than the
+  caller's is refused with 409 and `workspace_changed`, before it reads or
+  stores anything.
 
-  For the same reason the cookie is set in only two places, which the page
-  calls one at a time under a lock shared by its tabs: GET /api/workspace
-  (which makes a workspace if need be, and renews the cookie) and
-  POST /api/workspace/switch. No other route sets it, whether the page
-  calls it through a script, a download link or the address bar, so no
-  answer can arrive late and undo a switch.
+  For the same reason the workspace cookie is set in only two places, which
+  the page calls one at a time under a lock shared by its tabs: GET
+  /api/workspace (which makes a workspace if need be, renews the cookie, and
+  moves a guest's work into a tenant's) and POST /api/workspace/switch. No
+  other route sets it, whether the page calls it through a script, a
+  download link or the address bar, so no answer can arrive late and undo a
+  switch.
 
   The first three routes above read no stored rows and need no workspace.
-  `scheduled` removes workspaces that never did anything (see `purge`).
+  `scheduled` removes guest workspaces that never did anything (see `purge`).
 """
 
 import json
@@ -93,6 +129,7 @@ from workers import Response, WorkerEntrypoint
 
 from rbnet import area as ar
 from rbnet import detail as dt
+from rbnet import tenant as tn
 from rbnet import workspace as ws
 from rbnet.analysis import CELL_KM2, AnalysisError, analyze, plan_window
 from rbnet.params import Params, parse_params, parse_sites_csv, summary_csv
@@ -247,7 +284,7 @@ COPY_ANALYSES_SQL = (
     f"JOIN analyses s ON s.id = v->>'old' AND s.workspace_id = '{ws.SAMPLE_ID}'"
 )
 WORKSPACE = (
-    "SELECT json_object('id', id, 'created_at', created_at, "
+    "SELECT json_object('id', id, 'tenant_id', tenant_id, 'created_at', created_at, "
     "'last_seen_at', last_seen_at, 'changed_at', changed_at) AS j FROM workspaces "
 )
 BATCHES_SQL = (
@@ -274,7 +311,8 @@ class WorkspaceChanged(Exception):
 
 
 class Refused(Exception):
-    """The caller may not do this; `status` is 401 or 403."""
+    """The caller may not do this (401, 403), or who they are cannot be
+    checked just now (503)."""
 
     def __init__(self, message, status):
         super().__init__(message)
@@ -289,6 +327,17 @@ class Reply:
         self.body, self.status, self.headers = body, status, headers or {}
 
 
+# Routes that store, change or delete; a read-only workspace refuses them.
+def _writes(method, parts):
+    return method in ("POST", "DELETE") and parts[:1] in (["analyses"], ["batches"])
+
+
+SIGN_IN_TO_SAVE = (
+    "Sign in with your Rocky Branches account to save your work. Until then "
+    "you can run analyses and look at the sample data, but nothing is saved."
+)
+
+
 class Session:
     """Who is asking. The workspace is looked up, or made, by the first
     route that needs it (`Default.enter`), once per request."""
@@ -299,6 +348,10 @@ class Session:
         self.key = None  # the key the caller holds for it
         self.by_cookie = False  # whether that key came in the cookie
         self.cookie = None  # Set-Cookie value to answer with, if any
+        self.clear_cookie = False  # whether to remove the workspace cookie
+        self.who = None  # the signed-in platform customer (tenant.py), if any
+        self.who_known = False  # whether the platform has been asked
+        self.read_only = False  # a guest's or the sample's view: nothing stored
 
     def header(self, name):
         value = self.request.headers.get(name)
@@ -398,6 +451,9 @@ class Default(WorkerEntrypoint):
             # Also on an error: the workspace was made, so the browser must
             # learn its key or the next request would make another.
             headers["set-cookie"] = session.cookie
+        elif session.clear_cookie:
+            # Its guest workspace has moved into the tenant's.
+            headers["set-cookie"] = ws.clear_cookie(ws.is_https(request.url))
         return Response(reply.body, status=reply.status, headers=headers)
 
     async def route(self, request, method, parts, query, session):
@@ -411,10 +467,19 @@ class Default(WorkerEntrypoint):
             case ("GET", ["analysis.tex"]):
                 result, _ = await self.compute(parse_params(query))
                 return _text(to_latex(result["report"]))
+            case ("POST", ["analysis"]):
+                result, area = await self.compute(parse_params(await self.body(request)))
+                return _json({**result, "area": ar.to_geojson(area, result["request"]["radius_m"])})
             case ("POST", ["workspace"]):
+                if not self.guests_allowed():
+                    raise Refused(
+                        "New workspaces belong to Rocky Branches accounts. Sign in on the "
+                        "map page and make a command-line key under Your workspace.",
+                        403,
+                    )
                 key = ws.new_key()
                 created = await self.create_workspace(key)
-                return _json({**_public(created), "key": key}, 201)
+                return _json({**self.described(session, created), "key": key}, 201)
             case ("POST", ["workspace", "switch"]):
                 return _json(await self.switch(await self.body(request), session))
 
@@ -443,6 +508,8 @@ class Default(WorkerEntrypoint):
                 401,
             )
         w = found["id"]
+        if session.read_only and _writes(method, parts):
+            raise Refused(SIGN_IN_TO_SAVE, 401)
         match (method, parts):
             case ("GET", ["workspace"]):
                 if session.by_cookie:
@@ -451,9 +518,18 @@ class Default(WorkerEntrypoint):
                     # workspace under, so a renewal that arrives late cannot
                     # put back a workspace the browser has since left.
                     self.give_cookie(session, session.key)
-                return _json(_public(session.workspace))
+                return _json(self.described(session, session.workspace))
             case ("GET", ["workspace", "key"]):
-                return _json({**_public(session.workspace), "key": session.key})
+                if session.key is None and session.read_only:
+                    raise Refused(SIGN_IN_TO_SAVE, 401)
+                if session.key is None:
+                    raise Conflict(
+                        "This workspace belongs to your Rocky Branches account, so it has "
+                        "no browser key. Make a command-line key with POST /api/workspace/key."
+                    )
+                return _json({**self.described(session, session.workspace), "key": session.key})
+            case ("POST", ["workspace", "key"]):
+                return _json(await self.new_tenant_key(session), 201)
             case ("POST", ["analyses"]):
                 return _json(await self.create_analysis(await self.body(request), session), 201)
             case ("GET", ["analyses"]):
@@ -537,7 +613,7 @@ class Default(WorkerEntrypoint):
         return found[0] if found else None
 
     async def create_workspace(self, key):
-        """Make a workspace opened by `key`, holding a copy of the sample data.
+        """Make a guest workspace opened by `key`, holding a copy of the sample data.
 
         The row is written before the copies. If copying fails the request
         fails and the key is never handed out, so the half-made workspace
@@ -552,6 +628,17 @@ class Default(WorkerEntrypoint):
             ws.key_hash(key),
             now,
         )
+        await self.seed(wid)
+        return {
+            "id": wid,
+            "tenant_id": None,
+            "created_at": now,
+            "last_seen_at": now,
+            "changed_at": None,
+        }
+
+    async def seed(self, wid):
+        """Give workspace `wid` its copy of the sample data."""
         analyses = await self.rows(SAMPLE_PLAN_SQL, ws.SAMPLE_ID)
         batch_copies, copies = ws.plan_seed(analyses, _new_id)
         if copies:
@@ -559,14 +646,159 @@ class Default(WorkerEntrypoint):
         if batch_copies:
             await self.execute(COPY_BATCHES_SQL, wid, json.dumps(batch_copies))
             await self.execute(DROP_ROWS_WITHOUT_BATCH_SQL, wid)
-        return {"id": wid, "created_at": now, "last_seen_at": now, "changed_at": None}
+
+    async def tenant_workspace(self, tenant_id):
+        """The tenant's workspace, made (with its sample copy) if this is
+        their first visit.
+
+        The unique index on tenant_id keeps requests arriving together from
+        making two: each tries to write a row, one wins, and only the one
+        whose row won copies the sample data.
+        """
+        found = await self.rows(WORKSPACE + "WHERE tenant_id = ?1", tenant_id)
+        if found:
+            return found[0]
+        wid = _new_id()
+        await self.execute(
+            "INSERT OR IGNORE INTO workspaces (id, key_hash, tenant_id, created_at, "
+            "last_seen_at) VALUES (?1, NULL, ?2, ?3, ?3)",
+            wid,
+            tenant_id,
+            _now(),
+        )
+        found = await self.rows(WORKSPACE + "WHERE tenant_id = ?1", tenant_id)
+        if found[0]["id"] == wid:
+            await self.seed(wid)
+        return found[0]
+
+    # -- the platform's say ------------------------------------------------
+
+    def platform(self):
+        """The PLATFORM binding, or None where there is none (local runs)."""
+        return getattr(self.env, "PLATFORM", None)
+
+    def links(self):
+        return {
+            "login_url": str(getattr(self.env, "LOGIN_URL", None) or tn.LOGIN_URL),
+            "platform_url": str(getattr(self.env, "PLATFORM_URL", None) or tn.PLATFORM_URL),
+        }
+
+    async def who(self, session):
+        """The signed-in platform customer, as tenant.read_session_answer
+        gives them, or None. The platform is asked once per request."""
+        if session.who_known:
+            return session.who
+        token = tn.session_token(session.header("cookie"))
+        platform = self.platform()
+        who = None
+        if token is not None and platform is not None:
+            try:
+                who = tn.read_session_answer(await platform.forSession(token, tn.SERVICE_ID))
+            except Exception:
+                traceback.print_exc()
+                raise Refused(
+                    "We couldn't check your Rocky Branches sign-in just now. "
+                    "Please try again in a moment.",
+                    503,
+                ) from None
+        session.who, session.who_known = who, True
+        return who
+
+    def admit(self, who):
+        if who["access"] != "active":
+            raise Refused(tn.refusal(who["access"]), 403)
+
+    async def key_holder_may(self, workspace):
+        """A key that opens a tenant's workspace works only while the
+        platform still gives that tenant access."""
+        tenant_id = workspace.get("tenant_id")
+        if not tenant_id:
+            return
+        platform = self.platform()
+        try:
+            if platform is None:
+                raise RuntimeError("no PLATFORM binding")
+            access = tn.read_user_answer(await platform.forUser(tenant_id, tn.SERVICE_ID))
+        except Exception:
+            traceback.print_exc()
+            raise Refused(
+                "This workspace belongs to a Rocky Branches account, and the platform "
+                "couldn't be asked about it just now. Please try again in a moment.",
+                503,
+            ) from None
+        if access != "active":
+            raise Refused(tn.refusal(access), 403)
+
+    async def absorb(self, guest, tenant):
+        """Move a guest workspace's own work into a tenant's workspace.
+
+        Its own work is what has no `sample_id`: the analyses and batches it
+        ran or built. Its sample copies are left behind, as the tenant has
+        their own. The rows move first and the guest workspace goes last, so
+        a move that stops halfway is simply finished the next time; the
+        copies left behind are removed by `purge` once their workspace is
+        gone. Ids do not change, so links to the moved work keep working.
+        """
+        if guest["id"] == ws.SAMPLE_ID or guest.get("tenant_id") is not None:
+            return
+        for table in ("batches", "analyses"):
+            await self.execute(
+                f"UPDATE {table} SET workspace_id = ?2 "
+                "WHERE workspace_id = ?1 AND sample_id IS NULL",
+                guest["id"],
+                tenant["id"],
+            )
+        if guest["changed_at"] is not None and tenant["changed_at"] is None:
+            tenant["changed_at"] = _now()
+            await self.execute(
+                "UPDATE workspaces SET changed_at = ?2 WHERE id = ?1 AND changed_at IS NULL",
+                tenant["id"],
+                tenant["changed_at"],
+            )
+        await self.execute(
+            "DELETE FROM workspaces WHERE id = ?1 AND tenant_id IS NULL AND id <> ?2",
+            guest["id"],
+            ws.SAMPLE_ID,
+        )
+
+    def described(self, session, workspace):
+        """What a client is told about its workspace and who it is."""
+        who = session.who
+        mine = who is not None and workspace.get("tenant_id") == who["id"]
+        return {
+            **_public(workspace),
+            # Only someone who can change the sample is told they are in it.
+            "sample": workspace["id"] == ws.SAMPLE_ID and not session.read_only,
+            "read_only": session.read_only,
+            "account": {"email": who["email"]} if mine else None,
+            "tenant": workspace.get("tenant_id") is not None,
+            **self.links(),
+        }
+
+    async def new_tenant_key(self, session):
+        """A new command-line key for the caller's tenant workspace. The key
+        made before it stops working."""
+        workspace = session.workspace
+        if workspace.get("tenant_id") is None:
+            raise Conflict(
+                "A guest workspace's key is the one this browser already holds: "
+                "GET /api/workspace/key."
+            )
+        key = ws.new_key()
+        await self.execute(
+            "UPDATE workspaces SET key_hash = ?2 WHERE id = ?1", workspace["id"], ws.key_hash(key)
+        )
+        return {**self.described(session, workspace), "key": key}
 
     async def enter(self, session, create=False):
         """The caller's workspace, looked up once per request.
 
-        A browser without a known key is given a new workspace if `create`
-        is true (only GET /api/workspace asks for that); otherwise the
-        answer is None.
+        In order: a bearer key opens the workspace it names; a signed-in
+        platform customer gets their tenant's workspace (made on their
+        first visit, whatever `create` says, since there can only be one);
+        anyone else uses the guest workspace their cookie opens. A browser
+        without one is given a new guest workspace if `create` is true (only
+        GET /api/workspace asks for that); otherwise the answer is None.
         """
         if session.workspace is not None:
             return session.workspace
@@ -575,22 +807,43 @@ class Default(WorkerEntrypoint):
             found = await self.find_workspace(bearer)
             if found is None:
                 raise Refused("unknown workspace key", 401)
+            await self.key_holder_may(found)
             key = bearer
+            session.read_only = self.guest_read_only(found)
         else:
             key = ws.cookie_key(session.header("cookie"))
-            found = await self.find_workspace(key) if key else None
-            if found is None:
-                if not create:
-                    return None
-                key = ws.new_key()
-                found = await self.create_workspace(key)
-                self.give_cookie(session, key)
-        if _age_s(found["last_seen_at"]) > SEEN_EVERY_S:
+            by_key = await self.find_workspace(key) if key else None
+            who = await self.who(session)
+            if who is not None and not (by_key and by_key["id"] == ws.SAMPLE_ID):
+                self.admit(who)
+                found = await self.tenant_workspace(who["id"])
+                if create and by_key is not None and by_key.get("tenant_id") is None:
+                    await self.absorb(by_key, found)
+                    session.clear_cookie = True
+                key = None
+            else:
+                found = by_key
+                if found is not None:
+                    # A browser can hold a tenant's command-line key too.
+                    await self.key_holder_may(found)
+                    session.read_only = self.guest_read_only(found)
+                elif not self.guests_allowed():
+                    # Not signed in: the sample data, to look at only.
+                    found = (await self.rows(WORKSPACE + "WHERE id = ?1", ws.SAMPLE_ID))[0]
+                    session.read_only = True
+                    key = None
+                else:
+                    if not create:
+                        return None
+                    key = ws.new_key()
+                    found = await self.create_workspace(key)
+                    self.give_cookie(session, key)
+        if not session.read_only and _age_s(found["last_seen_at"]) > SEEN_EVERY_S:
             await self.execute(
                 "UPDATE workspaces SET last_seen_at = ?2 WHERE id = ?1", found["id"], _now()
             )
-            # `purge` removes only workspaces not seen for a month, so one
-            # it could remove always comes through here, and may have gone
+            # `purge` removes only guest workspaces not seen for a month, so
+            # one it could remove always comes through here, and may have gone
             # between the lookup and the line above. Look again: a row that
             # is still there now carries today's date and is safe from it.
             still = await self.rows(WORKSPACE + "WHERE id = ?1", found["id"])
@@ -605,8 +858,22 @@ class Default(WorkerEntrypoint):
                 found = await self.create_workspace(key)
                 self.give_cookie(session, key)
         session.workspace, session.key = found, key
-        session.by_cookie = bearer is None
+        session.by_cookie = bearer is None and key is not None
         return found
+
+    def guests_allowed(self):
+        """Whether visitors who are not signed in get guest workspaces they
+        can save in (GUEST_WORKSPACES="true"). By default they don't: saving
+        needs a Rocky Branches account."""
+        return str(getattr(self.env, "GUEST_WORKSPACES", "") or "").lower() in ("true", "1", "yes")
+
+    def guest_read_only(self, workspace):
+        """A guest workspace can be looked at but not changed, unless guest
+        workspaces are allowed. Tenants' workspaces and the sample (opened
+        with its secret) are never read-only."""
+        if workspace.get("tenant_id") is not None or workspace["id"] == ws.SAMPLE_ID:
+            return False
+        return not self.guests_allowed()
 
     def give_cookie(self, session, key):
         session.cookie = ws.set_cookie(key, ws.is_https(session.request.url))
@@ -629,26 +896,44 @@ class Default(WorkerEntrypoint):
             )
 
     async def switch(self, data, session):
-        """Point this browser at the workspace that `key` opens."""
+        """Point this browser at the workspace that `key` opens.
+
+        A signed-in customer always works in their tenant's workspace, so for
+        them a guest key moves that workspace's work in instead (see
+        `absorb`). The sample's key still switches, for the owner.
+        """
         key = data.get("key")
         found = await self.find_workspace(key.strip()) if isinstance(key, str) else None
         if found is None:
             raise AnalysisError("no workspace has that key")
+        who = await self.who(session)
+        if who is not None and found["id"] != ws.SAMPLE_ID:
+            self.admit(who)
+            tenant = await self.tenant_workspace(who["id"])
+            if found.get("tenant_id") is not None and found["id"] != tenant["id"]:
+                raise Conflict(
+                    "That key opens another Rocky Branches account's workspace. You are "
+                    "signed in, so this browser uses your own account's workspace."
+                )
+            await self.absorb(found, tenant)
+            return {**self.described(session, tenant), "moved": found["id"] != tenant["id"]}
+        await self.key_holder_may(found)
         self.give_cookie(session, key.strip())
-        return _public(found)
+        return self.described(session, found)
 
     async def purge(self):
-        """Remove workspaces that never did anything and are not coming back.
+        """Remove guest workspaces that never did anything and are not coming back.
 
         A workspace with no `changed_at` holds only its untouched copy of
         the sample data, so removing it loses nothing: a browser that
         returns with its key is simply given a new one with a fresh copy.
-        A workspace that has run, deleted or built anything is never removed.
+        A workspace that has run, deleted or built anything is never removed,
+        and neither is a tenant's.
         """
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=UNTOUCHED_DAYS)
         ).isoformat(timespec="seconds")
-        untouched = "changed_at IS NULL AND last_seen_at < ?1 AND id <> ?2"
+        untouched = "changed_at IS NULL AND last_seen_at < ?1 AND id <> ?2 AND tenant_id IS NULL"
         stale = await self.rows(
             "SELECT json_object('id', id) AS j FROM workspaces "
             f"WHERE {untouched} ORDER BY last_seen_at LIMIT {PURGE_LIMIT}",
@@ -732,11 +1017,23 @@ class Default(WorkerEntrypoint):
             "SELECT (SELECT count(*) FROM counties) AS counties, "
             "(SELECT count(DISTINCT geoid) FROM county_population) AS with_population"
         ).first()
-        # Reported, never made: opening the page alone creates nothing.
-        workspace = await self.enter(session)
+        # Reported, never made: opening the page alone creates nothing. Who
+        # is signed in is shown even when the workspace cannot be.
+        account, problem, workspace = None, None, None
+        try:
+            who = await self.who(session)
+            if who is None:
+                workspace = await self.enter(session)
+            else:
+                account = {"email": who["email"], "access": who["access"]}
+        except Refused as exc:
+            problem = str(exc)
         return {
             "ok": True,
-            "workspace": _public(workspace) if workspace else None,
+            "workspace": self.described(session, workspace) if workspace else None,
+            "account": account,
+            "account_problem": problem,
+            **self.links(),
             "active": {
                 "roads": self.env.ROADS_DATASET,
                 "counties": self.env.COUNTIES_DATASET,

@@ -103,6 +103,13 @@ workspace is opened by its key.
   starts with a copy of the sample analyses.
 - `rb-road-network workspace` shows which workspace is in use;
   `--show-key` prints its key and `--new` starts a fresh workspace.
+- Saving needs a Rocky Branches account. Older guest keys still read their
+  workspace but cannot save, and the client can no longer make a new one.
+- If you are signed in on the map page with your Rocky Branches account,
+  your workspace belongs to the account. To use it here, press "Copy a new
+  command-line key" under "Your workspace" and pass the key with
+  `--workspace-key` or `RB_WORKSPACE_KEY`. Each new key replaces the last,
+  and a key works only while your account has rb-road-network.
 - The map page keeps its own workspace in the browser. To use that one
   here, copy its key from the page ("Your workspace") and pass it with
   `--workspace-key` or `RB_WORKSPACE_KEY`. To see the client's runs on the

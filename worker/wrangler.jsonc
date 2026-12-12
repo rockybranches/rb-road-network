@@ -25,10 +25,10 @@
             "enabled": true
         }
     },
-    // The API has no accounts: each browser or client gets a private
-    // workspace of its own (see "Workspaces" in README.md), so the Worker can
-    // be public. Cloudflare Access in front of it is optional. Preview
-    // addresses stay off.
+    // The Worker is public. Rocky Branches platform customers who are signed
+    // in save to their own account's workspace on every device; anyone else
+    // can run analyses and look at the sample data, but not save (see
+    // "Tenants" in README.md). Preview addresses stay off.
         "workers_dev": true,
     "preview_urls": false,
     // The map page. Files here are served directly; every other path,
@@ -49,8 +49,26 @@
     // a new label and switched here, so a reload never disturbs live queries.
 	"vars": {
 	    "ROADS_DATASET": "osm-2026-11",
-	    "COUNTIES_DATASET": "tl-2016"
+	    "COUNTIES_DATASET": "tl-2016",
+	    // Where visitors sign in, and the platform that decides who may use
+	    // this service (see "Tenants" in README.md).
+	    "LOGIN_URL": "https://login.rockybranches.com",
+	    "PLATFORM_URL": "https://app.rockybranches.com",
+	    // "true" gives visitors who are not signed in a guest workspace they
+	    // can save in, as before tenants. Off: saving needs an account.
+	    "GUEST_WORKSPACES": "false"
 	},
+    // Who a signed-in visitor is, and whether they may use this service, is
+    // asked of the Rocky Branches platform's ServiceAccess entrypoint (RPC).
+    // rb-platform must be deployed with that entrypoint before this Worker
+    // is deployed with this binding.
+    "services": [
+	{
+	    "binding": "PLATFORM",
+	    "service": "rb-platform",
+	    "entrypoint": "ServiceAccess"
+	}
+    ],
     "d1_databases": [
 	{
 	    "binding": "DB",

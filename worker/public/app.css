@@ -122,9 +122,9 @@ button, .button {
 }
 
 /* The display rules above would otherwise override the hidden attribute. */
-button[hidden], .button[hidden], form[hidden], label[hidden] { display: none; }
+button[hidden], .button[hidden], form[hidden], label[hidden], .actions[hidden] { display: none; }
 button:disabled { opacity: 0.6; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
 button.danger { color: var(--danger); }
 button.link { border: 0; background: none; padding: 0; color: var(--accent); }
 
@@ -186,6 +186,7 @@ tr.clickable:hover { background: var(--panel); }
 }
 
 #workspace { margin-top: 28px; padding-top: 4px; border-top: 1px solid var(--line); }
+#account-email { overflow-wrap: anywhere; }
 #workspace-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .warning { background: var(--warn-bg); color: var(--warn-text); border-radius: 6px; padding: 8px 10px; }
 

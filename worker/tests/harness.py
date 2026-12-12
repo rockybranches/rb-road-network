@@ -137,6 +137,38 @@ class FakeMessage:
         self.outcome = "retry"
 
 
+class FakePlatform:
+    """Stands in for rb-platform's ServiceAccess entrypoint (see
+    rbnet/tenant.py). A session token is the name of a user below."""
+
+    def __init__(self):
+        self.users = {
+            "alice": {"id": "u-alice", "email": "alice@example.com"},
+            "bob": {"id": "u-bob", "email": "bob@example.com"},
+        }
+        self.access = {}  # user id -> access, if not "active"
+        self.down = False
+        self.calls = []
+
+    def _access(self, uid):
+        return self.access.get(uid, "active")
+
+    async def forSession(self, token, service):
+        self.calls.append(("forSession", token, service))
+        if self.down:
+            raise RuntimeError("platform unreachable")
+        user = self.users.get(token)
+        if user is None:
+            return json.dumps({"user": None, "access": None})
+        return json.dumps({"user": user, "access": self._access(user["id"])})
+
+    async def forUser(self, uid, service):
+        self.calls.append(("forUser", uid, service))
+        if self.down:
+            raise RuntimeError("platform unreachable")
+        return json.dumps({"access": self._access(uid)})
+
+
 def make_env():
     db = FakeD1()
     # A road along row 50 of one tile, all of it in one county.
@@ -166,6 +198,10 @@ def make_env():
         COUNTIES_DATASET="tl-test",
         DETAIL_QUEUE=FakeQueue(),
         DETAILS=FakeR2(),
+        PLATFORM=FakePlatform(),
+        # The guest-workspace tests run with guests allowed; the tests of
+        # "sign in to save" (the default) turn it off.
+        GUEST_WORKSPACES="true",
     )
 
 
@@ -187,6 +223,9 @@ class Client:
         self.worker, self.env, self.page = worker, env, page
         self.cookie = None  # "name=value", as sent in the Cookie header
         self.set_cookie = None  # the last Set-Cookie header received, whole
+        # rockybranches-auth's cookie, which this Worker never sets: the
+        # name of a FakePlatform user, or a whole "rb_session=..." string.
+        self.session = None
 
     def call(self, method, path, body=None, headers=None):
         async def text():
@@ -196,8 +235,12 @@ class Client:
         stored = path.startswith(("/api/analyses", "/api/batches", "/api/workspace/key"))
         if self.page and stored and self.cookie is None and "authorization" not in sent:
             self.call("GET", "/api/workspace")
-        if self.cookie and "cookie" not in sent:
-            sent["cookie"] = self.cookie
+        if "cookie" not in sent:
+            jar = [self.cookie] if self.cookie else []
+            if self.session:
+                jar.append(self.session if "=" in self.session else f"rb_session={self.session}")
+            if jar:
+                sent["cookie"] = "; ".join(jar)
         request = SimpleNamespace(
             url=ORIGIN + path, method=method, text=text, headers=sent
         )
@@ -205,7 +248,7 @@ class Client:
         given = response.headers.get("set-cookie")
         if given:
             self.set_cookie = given
-            self.cookie = given.split(";")[0]
+            self.cookie = None if "Max-Age=0" in given else given.split(";")[0]
         return response
 
 

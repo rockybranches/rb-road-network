@@ -4,7 +4,9 @@ Cloudflare Python Worker that answers "which counties, and how many people,
 are within a road distance of this point" from data stored in D1. It serves
 a map page, keeps every analysis run from that page, and runs batches of
 sites from a CSV. What it keeps is private to each user: see
-[Workspaces](#workspaces).
+[Workspaces](#workspaces). Customers of the Rocky Branches platform
+(app.rockybranches.com) keep theirs in their account: see
+[Tenants](#tenants).
 
 ## How it works
 
@@ -43,11 +45,66 @@ sites from a CSV. What it keeps is private to each user: see
 - `tests/` — run with ordinary pytest; `rbnet` has no Cloudflare imports
 - `../tools/ingest/` — local tools that build the SQL loaded into D1
 
+## Tenants
+
+A **tenant** is a customer of the Rocky Branches platform, signed in with
+their Rocky Branches account (rockybranches-auth). Each tenant has one
+workspace (see below), the same on every browser and device they sign in
+from. Who may use this service is the platform's decision, not this
+Worker's: it is the access shown on the platform's Services page, set by
+staff in its Admin area.
+
+- **How a tenant is recognised.** rockybranches-auth's `rb_session` cookie
+  covers all of rockybranches.com, so the browser sends it here too. The
+  Worker passes the token, and nothing else, to the platform's
+  `ServiceAccess` entrypoint over the `PLATFORM` service binding (RPC; see
+  rb-platform's README, "Access policy for services' own Workers"), which
+  answers who it belongs to and their access to `rb-road-network`. The
+  tenant is identified by their rockybranches-auth user id, the id the
+  platform keys everything by (`workspaces.tenant_id`); their email is
+  shown on the page but not stored. A request carrying two `rb_session`
+  cookies counts as signed out, as rockybranches-auth's README asks.
+- **Access.** Only access `active` lets a tenant in. A tenant whose access
+  was removed, or who doesn't have the service yet, is answered 403 with
+  where to ask, and their saved work is kept for when it comes back. If the
+  platform can't be asked, the answer is 503: the Worker never guesses, and
+  never falls back to a guest workspace for someone who is signed in.
+- **Their workspace** is made the first time they arrive, with a copy of
+  the sample data, and is never removed by the cleanup.
+- **Saving needs an account.** A visitor who is not signed in sees the
+  sample data, read-only, and can run analyses without saving them (the
+  map page then uses `POST /api/analysis`, which also returns the reachable
+  area). Anything that would store, change or delete is answered 401 with a
+  request to sign in, and no guest workspace is made. Guest workspaces made
+  before tenants open read-only until their browser signs in. Set the
+  variable `GUEST_WORKSPACES` to `"true"` to give visitors guest workspaces
+  they can save in, as before (do this in `.dev.vars` for a local
+  `pywrangler dev`, which has no platform to sign in with).
+- **Moving in.** When a browser that has a guest workspace signs in, the
+  guest workspace's own work (what it ran and built, not its sample copies)
+  moves into the tenant's workspace, under the same ids, so its links keep
+  working; the guest workspace and its cookie are removed. Entering another
+  browser's guest key under "Use another key" while signed in moves that
+  workspace's work in the same way.
+- **Command-line keys.** A tenant's workspace has no browser key. On the
+  map page, "Copy a new command-line key" makes one for the command-line
+  client (`POST /api/workspace/key`); each new key replaces the one before.
+  A key that opens a tenant's workspace works only while the platform still
+  gives that tenant access (`ServiceAccess.forUser`).
+- **The sample.** A browser holding the `SAMPLE_WORKSPACE_KEY` keeps the
+  sample workspace even when signed in, so the owner can still edit it.
+- **Without the binding** (a local `pywrangler dev`, or a copy deployed
+  elsewhere) nobody is a tenant, so nothing can be saved unless
+  `GUEST_WORKSPACES` is `"true"`.
+
 ## Workspaces
 
-The Worker has no accounts and asks nobody to sign in. Instead, every
-browser or client gets a **workspace**: a private set of analyses and
-batches. Nothing stored in one workspace can be listed, read, run, changed
+With `GUEST_WORKSPACES` set to `"true"`, every visitor who is not signed in,
+and every client with a guest key, gets a **guest workspace** they can save
+in: a private set of analyses and batches. By default guest workspaces are
+read-only (see [Tenants](#tenants)). Tenants get a
+workspace too (see [Tenants](#tenants)); everything below holds for both
+kinds, except where it says guest. Nothing stored in one workspace can be listed, read, run, changed
 or deleted from another; a row of another workspace answers "not found",
 exactly as a row that does not exist.
 
@@ -84,7 +141,7 @@ exactly as a row that does not exist.
   uv run pywrangler secret put SAMPLE_WORKSPACE_KEY
   ```
 
-- **Cleaning up.** A cron trigger runs once a day and removes workspaces
+- **Cleaning up.** A cron trigger runs once a day and removes guest workspaces
   that were opened but never used: nothing run, deleted or built, and not
   seen for 30 days. Such a workspace holds only its untouched sample copy,
   and a browser that comes back is given a new one. A workspace that has
@@ -350,6 +407,33 @@ uv run pywrangler deploy
 - Links to stored analyses that were shared before keep working: they now
   open each visitor's own copy.
 
+### Tenants: one-time setup
+
+Tenants arrive with migration `0006_tenants.sql` and the `PLATFORM` service
+binding to rb-platform's `ServiceAccess` entrypoint. In this order:
+
+1. **Deploy rb-platform** with its `ServiceAccess` entrypoint (its README,
+   "Deploying"). Until it has one, a deploy of this Worker with the binding
+   is refused by Cloudflare, or every signed-in request answers 503.
+2. **Apply the migration**, then **deploy this Worker**:
+
+   ```bash
+   uv run pywrangler d1 migrations apply DB --remote
+   uv run pywrangler deploy
+   ```
+
+- Existing guest workspaces become read-only. Each one's own work moves
+  into an account the first time its browser signs in. Command-line keys of
+  guest workspaces can read but not save; a signed-in customer makes a new
+  key on the map page.
+- The platform lists this service at `rb-road-network.rockybranches.com`
+  (and `roads.` and `roadsrb.`). The Worker must be on a rockybranches.com
+  address to receive the sign-in cookie; on `workers.dev` everyone is a
+  guest.
+- Afterwards: open the map page signed in, check that "Your workspace" shows
+  your email, save an analysis, and open it from a second browser signed in
+  as the same account.
+
 ### Detailed results: one-time setup
 
 Detailed results need an R2 bucket and a queue (R2 must be enabled on the
@@ -386,3 +470,14 @@ Cloudflare API token made from the "Edit Cloudflare Workers" template.
 Load new data under a new dataset label and switch `ROADS_DATASET` or
 `COUNTIES_DATASET` in `wrangler.jsonc`, so a reload never changes what live
 requests read.
+
+## References
+
+Outside sources the tenant and workspace design rests on:
+
+- Cloudflare, "Service bindings: RPC (WorkerEntrypoint)", Workers documentation. Named entrypoints reachable only through a binding, which is why the platform can answer for a user id over RPC and no public route does. <https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/rpc/>
+- Cloudflare, changelog entry on RPC between Python and JavaScript Workers, 3 August 2026. Calling the TypeScript platform from this Python Worker. <https://developers.cloudflare.com/changelog/post/2026-08-03-python-javascript-rpc/>
+- Cloudflare, "Foreign Function Interface (FFI)", Python Workers documentation. Why the platform answers with JSON strings rather than objects. <https://developers.cloudflare.com/workers/languages/python/ffi/>
+- A. Barth, "HTTP State Management Mechanism", RFC 6265, IETF, April 2011. Section 5.4: a browser sends every cookie whose domain and path match, so a sibling subdomain can add a second `rb_session`; sections 5.2.2 and 5.3: a cookie set again with `Max-Age=0` expires at once and is removed. <https://www.rfc-editor.org/rfc/rfc6265>
+- OWASP Cheat Sheet Series, "Session Management Cheat Sheet". `HttpOnly`, `Secure` and `SameSite` on the workspace cookie, and failing closed when a session can't be checked. <https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html>
+- SQLite, "Partial Indexes". A `UNIQUE` index `WHERE tenant_id IS NOT NULL` allows one workspace per tenant while guest workspaces have none; `INSERT OR IGNORE` lets two first requests race without making two. <https://www.sqlite.org/partialindex.html>

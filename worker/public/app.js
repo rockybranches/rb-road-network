@@ -442,6 +442,8 @@ function renderReport(report) {
 // asks for it and then checks back until it is ready.
 const DETAIL_POLL_MS = 5000;
 let detailTimer = null;
+// The download address of an unsaved result's area, made on the page.
+let areaBlobUrl = null;
 
 function renderDetail(record, detail) {
   clearTimeout(detailTimer);
@@ -510,7 +512,8 @@ async function showAnalysis(record) {
 
   $("#result-title").textContent = siteName(request);
   $("#result-meta").textContent =
-    `${fmt(request.radius_m / 1000, 1)} km by road · saved ${when(record.created_at)}` +
+    `${fmt(request.radius_m / 1000, 1)} km by road · ` +
+    (record.unsaved ? "not saved: sign in to save" : `saved ${when(record.created_at)}`) +
     (result.start.moved_to_nearest_road ? " · start moved to the nearest road" : "");
   $("#result-warnings").replaceChildren(...result.warnings.map((w) => el("li", {}, w)));
 
@@ -526,19 +529,43 @@ async function showAnalysis(record) {
   renderReport(report);
 
   const slug = siteName(request).replace(/[^\w.-]+/g, "_");
-  Object.assign($("#dl-tex"), { href: `/api/analyses/${record.id}/report.tex`, download: `${slug}.tex` });
-  Object.assign($("#dl-geojson"), {
-    href: `/api/analyses/${record.id}/area.geojson`,
-    download: `${slug}.geojson`,
-  });
+  if (areaBlobUrl) URL.revokeObjectURL(areaBlobUrl);
+  areaBlobUrl = null;
+  // An unsaved result has no address of its own: its area downloads from
+  // the page, and the LaTeX table, detailed result and link need it saved.
+  $("#dl-tex").hidden = Boolean(record.unsaved);
+  $("#copy-link").hidden = Boolean(record.unsaved);
+  $("#delete-analysis").hidden = Boolean(record.unsaved) || readOnly;
+  if (record.unsaved) {
+    areaBlobUrl = URL.createObjectURL(
+      new Blob([JSON.stringify(record.area)], { type: "application/geo+json" }),
+    );
+    Object.assign($("#dl-geojson"), { href: areaBlobUrl, download: `${slug}.geojson` });
+  } else {
+    Object.assign($("#dl-tex"), { href: `/api/analyses/${record.id}/report.tex`, download: `${slug}.tex` });
+    Object.assign($("#dl-geojson"), {
+      href: `/api/analyses/${record.id}/area.geojson`,
+      download: `${slug}.geojson`,
+    });
+  }
   renderDetail(record, record.detail);
+  // Building a detailed result saves it, so a visitor can only download one
+  // that is already built.
+  if (readOnly || record.unsaved) {
+    $("#detail-build").hidden = true;
+    if (!record.detail || record.detail.status !== "done") $("#detail-status").hidden = true;
+  }
   $("#copy-link").title = record.sample_id
     ? "A link to this sample. It opens each visitor's own copy."
     : "A link for you. It opens only in your workspace.";
   $("#result").hidden = false;
   showError($("#form-error"), "");
   selectTab("analyze");
-  if (location.hash !== `#a/${linkId(record)}`) history.replaceState(null, "", `#a/${linkId(record)}`);
+  if (record.unsaved) {
+    if (location.hash) history.replaceState(null, "", location.pathname);
+  } else if (location.hash !== `#a/${linkId(record)}`) {
+    history.replaceState(null, "", `#a/${linkId(record)}`);
+  }
 
   clearOverlay();
   setPin(result.start.lat, result.start.lon);
@@ -554,7 +581,7 @@ async function showAnalysis(record) {
   map.fitBounds(reference.getBounds(), { padding: [10, 10] });
   setAreaBounds(reference.getBounds());
 
-  const geojson = await api(`/api/analyses/${record.id}/area.geojson`);
+  const geojson = record.unsaved ? record.area : await api(`/api/analyses/${record.id}/area.geojson`);
   if (current === record) {
     drawArea(geojson, [result.start.lat, result.start.lon]);
     pin.bringToFront();
@@ -580,18 +607,31 @@ $("#analysis-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   button.textContent = "Running…";
   try {
-    const record = await api("/api/analyses", {
-      method: "POST",
-      body: {
-        label: form.elements.label.value.trim(),
-        lat: numberField(form, "lat", "Latitude"),
-        lon: numberField(form, "lon", "Longitude"),
-        radius_m: numberField(form, "radius_km", "Road distance") * 1000,
-        tons_per_person: numberField(form, "tons_per_person", "Tons per person"),
-        min_km2: numberField(form, "min_km2", "Minimum county area"),
-      },
-    });
-    await showAnalysis(record);
+    const body = {
+      label: form.elements.label.value.trim(),
+      lat: numberField(form, "lat", "Latitude"),
+      lon: numberField(form, "lon", "Longitude"),
+      radius_m: numberField(form, "radius_km", "Road distance") * 1000,
+      tons_per_person: numberField(form, "tons_per_person", "Tons per person"),
+      min_km2: numberField(form, "min_km2", "Minimum county area"),
+    };
+    await ensureWorkspace();
+    if (readOnly) {
+      // Not signed in: run it without saving, and show it all the same.
+      const { area, ...result } = await api("/api/analysis", { method: "POST", body });
+      await showAnalysis({
+        id: null,
+        unsaved: true,
+        request: result.request,
+        result,
+        area,
+        detail: null,
+        sample_id: null,
+        created_at: new Date().toISOString(),
+      });
+    } else {
+      await showAnalysis(await api("/api/analyses", { method: "POST", body }));
+    }
   } catch (error) {
     showError($("#form-error"), error.message);
   } finally {
@@ -877,14 +917,70 @@ $("#batch-form").addEventListener("submit", async (event) => {
 
 // ---------------------------------------------------------- workspace
 
+// Whether this page's workspace belongs to a Rocky Branches account (a
+// tenant's), which changes what its key buttons do.
+let tenantWorkspace = false;
+// Whether this page can only look: a visitor who is not signed in sees the
+// sample data and can run analyses, but saving needs an account.
+let readOnly = false;
+
 function showWorkspace(workspace) {
   workspaceId = workspace ? workspace.id : null;
   $("#workspace-id").textContent = workspace
     ? workspace.sample
       ? "the sample data"
-      : workspace.id
+      : workspace.tenant
+        ? "your account's"
+        : workspace.id
     : "not started yet";
   $("#workspace-sample").hidden = !(workspace && workspace.sample);
+  tenantWorkspace = Boolean(workspace && workspace.tenant && !workspace.sample);
+  readOnly = Boolean(workspace && workspace.read_only);
+  if (workspace && workspace.read_only) $("#workspace-id").textContent = "the sample data, to look at";
+  $("#workspace-copy-key").hidden = readOnly && !workspace.tenant;
+  $("#workspace-hint-guest").hidden = tenantWorkspace;
+  $("#workspace-hint-tenant").hidden = !tenantWorkspace;
+  $("#workspace-form-guest").hidden = tenantWorkspace;
+  $("#workspace-form-tenant").hidden = !tenantWorkspace;
+  $("#workspace-copy-key").textContent = copyKeyLabel();
+  if (workspace) {
+    showAccount({
+      email: workspace.account && workspace.account.email,
+      loginUrl: workspace.login_url,
+      platformUrl: workspace.platform_url,
+    });
+  }
+}
+
+const copyKeyLabel = () => (tenantWorkspace ? "Copy a new command-line key" : "Copy workspace key");
+
+// rockybranches-auth only sends people back to https pages of
+// rockybranches.com; anywhere else (a local copy) the link just signs in.
+function signInUrl(loginUrl) {
+  const ours =
+    location.protocol === "https:" &&
+    (location.hostname === "rockybranches.com" || location.hostname.endsWith(".rockybranches.com"));
+  return ours ? `${loginUrl}/?redirect=${encodeURIComponent(location.href)}` : `${loginUrl}/`;
+}
+
+// Who is signed in, from the status or the workspace. `access` is the
+// platform's word on this service, when the status gives it.
+function showAccount({ email, access, loginUrl, platformUrl, problem }) {
+  const signedIn = Boolean(email);
+  $("#account-signed-in").hidden = !signedIn;
+  $("#account-signed-out").hidden = signedIn || Boolean(problem);
+  $("#account-sign-in-row").hidden = signedIn || Boolean(problem);
+  if (signedIn) $("#account-email").textContent = email;
+  if (platformUrl) $("#account-link").href = platformUrl;
+  if (loginUrl) $("#account-sign-in").href = signInUrl(loginUrl);
+  let warning = problem || "";
+  if (signedIn && access && access !== "active") {
+    warning =
+      access === "revoked"
+        ? "Your access to rb-road-network was removed on the Rocky Branches platform, so nothing can be saved here. Your saved work is kept."
+        : "Your Rocky Branches account doesn't have rb-road-network yet, so nothing can be saved here. You can ask for it on the platform's Services page.";
+  }
+  showError($("#account-problem"), warning);
 }
 
 // Copy text that is still on its way (a promise). Safari lets a page write to
@@ -915,12 +1011,17 @@ $("#workspace-copy-key").addEventListener("click", async (event) => {
   field.value = "";
   const key = (async () => {
     await ensureWorkspace();
-    return (await api("/api/workspace/key")).key;
+    // A tenant's workspace has no browser key: each press makes a new
+    // command-line key, and the one before stops working.
+    const made = tenantWorkspace
+      ? await api("/api/workspace/key", { method: "POST" })
+      : await api("/api/workspace/key");
+    return made.key;
   })();
   try {
     await copyWhenReady(key);
     button.textContent = "Copied. Keep it private";
-    setTimeout(() => (button.textContent = "Copy workspace key"), 2500);
+    setTimeout(() => (button.textContent = copyKeyLabel()), 2500);
   } catch (error) {
     // Either there is no key to copy, or the browser would not copy it. In
     // the second case the key is shown, so that it can still be taken along.
@@ -981,6 +1082,13 @@ api("/api/status")
       `Roads ${status.active.roads} · counties ${status.active.counties}`;
     // Shown if this browser already has a workspace; looking makes none.
     if (!workspaceReady) showWorkspace(status.workspace);
+    showAccount({
+      email: status.account && status.account.email,
+      access: status.account && status.account.access,
+      loginUrl: status.login_url,
+      platformUrl: status.platform_url,
+      problem: status.account_problem,
+    });
   })
   .catch(() => {
     $("#datasets").textContent = "The data service is not responding.";
