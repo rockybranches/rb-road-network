@@ -1,80 +1,45 @@
-with import <nixpkgs> { };
+# The rb-road-network command-line client. It only talks to the Worker over
+# HTTP; the Worker itself is deployed to Cloudflare, not built by Nix.
+#
+# Called from flake.nix with python3Packages.callPackage.
+{
+  lib,
+  buildPythonApplication,
+  hatchling,
+  click,
+  geopandas,
+  pytestCheckHook,
+}:
 
-let
-  pkgs = import <nixpkgs> { };
-in
-pkgs.stdenv.mkDerivation rec {
+buildPythonApplication {
   pname = "rb-road-network";
-  version = "0.1.0";
+  version = (lib.importTOML ./pyproject.toml).project.version;
+  pyproject = true;
 
-  # Source directory
-  src = ./.;
+  # Only what the wheel and its tests need, so that changes elsewhere in the
+  # repository do not rebuild it.
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./pyproject.toml
+      ./README.md
+      ./rb_road_network
+      ./tests
+    ];
+  };
 
-  # Build dependencies
-  nativeBuildInputs = [
-    pkgs.cmake
-    pkgs.pkg-config
+  build-system = [ hatchling ];
+
+  dependencies = [
+    click
+    geopandas
   ];
 
-  # Runtime dependencies
-  buildInputs = [
-    pkgs.gnumake
-    pkgs.gcc
-    pkgs.shapelib
-    pkgs.libpng
-    pkgs.gdal
-    pkgs.wget
-    pkgs.jq
-    pkgs.gtk3
-    pkgs.glew
-    pkgs.freetype
-    pkgs.cairo
-    pkgs.libxml2
-    pkgs.spdlog
-  ];
+  nativeCheckInputs = [ pytestCheckHook ];
 
-  # Build phase
-  buildPhase = ''
-    runHook preBuild
-
-    mkdir -p $out/bin
-
-    # Compile justPop binary
-    make clean && \
-      make build
-
-    # Compile roadsrb binary
-    g++ -std=gnu++2a -fconcepts \
-      -I${src}/include \
-      -o $out/bin/roadsrb \
-      ${src}/src/roadsrb.cc ${src}/src/lodepng.cpp \
-      -lshp -pthread -lstdc++fs \
-      $(pkg-config --cflags --libs gtk+-3.0) \
-      $(pkg-config --cflags --libs gmodule-export-2.0) \
-      -lcairo -lxml2
-
-    runHook postBuild
-  '';
-
-  # Install phase
-  installPhase = ''
-    runHook preInstall
-
-    # Copy resources
-    mkdir -p $out/share/rb-road-network
-    cp -r ${src}/resources/* $out/share/rb-road-network/ 2>/dev/null || true
-
-    # Copy scripts
-    mkdir -p $out/libexec/rb-road-network
-    cp -r ${src}/scripts/* $out/libexec/rb-road-network/ 2>/dev/null || true
-
-    runHook postInstall
-  '';
-
-  # Metadata
-  meta = with pkgs.lib; {
-    homepage = "https://github.com/rocapp/rb-road-network";
-    description = "GIS toolkit for creating market area reports, including: US county demographics, road-distance market area maps";
-    platforms = platforms.linux;
+  meta = {
+    homepage = "https://github.com/rockybranches/rb-road-network";
+    description = "Command-line client for road-distance market area analysis and demographic reporting";
+    mainProgram = "rb-road-network";
   };
 }

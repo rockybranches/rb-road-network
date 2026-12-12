@@ -1,95 +1,95 @@
 {
-	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "rb-road-network",
-	"main": "src/entry.py",
-	"compatibility_date": "2026-11-01",
-	"compatibility_flags": [
-		"python_workers"
-	],
-  "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1,
-    "redact_query_string": false,
-    "logs": {
-      "enabled": true,
-      "head_sampling_rate": 1,
-      "invocation_logs": true,
-      "persist": true
+    "$schema": "node_modules/wrangler/config-schema.json",
+    "name": "rb-road-network",
+    "main": "src/entry.py",
+    "compatibility_date": "2026-11-01",
+    "compatibility_flags": [
+	"python_workers"
+    ],
+    "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "redact_query_string": false,
+        "logs": {
+            "enabled": true,
+            "head_sampling_rate": 1,
+            "invocation_logs": true,
+            "persist": true
+        },
+        "traces": {
+            "enabled": true,
+            "head_sampling_rate": 1,
+            "persist": true
+        },
+        "issues": {
+            "enabled": true
+        }
     },
-    "traces": {
-      "enabled": true,
-      "head_sampling_rate": 1,
-      "persist": true
-    },
-    "issues": {
-      "enabled": true
-    }
-  },
-	// The API has no accounts: each browser or client gets a private
-	// workspace of its own (see "Workspaces" in README.md), so the Worker can
-	// be public. Cloudflare Access in front of it is optional. Preview
-	// addresses stay off.
-	"workers_dev": true,
-	"preview_urls": false,
-	// The map page. Files here are served directly; every other path,
-	// including all of /api, goes to the Worker.
+    // The API has no accounts: each browser or client gets a private
+    // workspace of its own (see "Workspaces" in README.md), so the Worker can
+    // be public. Cloudflare Access in front of it is optional. Preview
+    // addresses stay off.
+        "workers_dev": true,
+    "preview_urls": false,
+    // The map page. Files here are served directly; every other path,
+    // including all of /api, goes to the Worker.
 	"assets": {
-		"directory": "./public"
+	    "directory": "./public"
 	},
-	// The search is CPU-bound; the 10 ms free-plan limit cannot run it.
+    // The search is CPU-bound; the 10 ms free-plan limit cannot run it.
 	"limits": {
-		"cpu_ms": 60000
+	    "cpu_ms": 60000
 	},
-	// Once a day, remove workspaces that were opened but never used (see
-	// `purge` in src/entry.py). Nothing a user ran or built is ever removed.
+    // Once a day, remove workspaces that were opened but never used (see
+	                                                              // `purge` in src/entry.py). Nothing a user ran or built is ever removed.
 	"triggers": {
-		"crons": ["17 9 * * *"]
+	    "crons": ["17 9 * * *"]
 	},
-	// Which loaded dataset versions the Worker reads. New data is loaded under
-	// a new label and switched here, so a reload never disturbs live queries.
+    // Which loaded dataset versions the Worker reads. New data is loaded under
+    // a new label and switched here, so a reload never disturbs live queries.
 	"vars": {
-		"ROADS_DATASET": "osm-2026-11",
-		"COUNTIES_DATASET": "tl-2016"
+	    "ROADS_DATASET": "osm-2026-11",
+	    "COUNTIES_DATASET": "tl-2016"
 	},
-	"d1_databases": [
-		{
-			"binding": "DB",
-			"database_name": "rb-road-network",
-			"database_id": "fb2aeb0d-15fd-448a-b053-ecc3b4e2198a",
-			"migrations_dir": "migrations"
-		}
-	],
-	// Fully detailed results. They are too large for D1, so they are built by
-	// a queue consumer in this same Worker and kept in R2. Both must be
-	// created before the first deploy that has these bindings (see
-	// "Detailed results" in README.md).
+    "d1_databases": [
+	{
+	    "binding": "DB",
+	    "database_name": "rb-road-network",
+	    "database_id": "fb2aeb0d-15fd-448a-b053-ecc3b4e2198a",
+	    "migrations_dir": "migrations"
+	}
+    ],
+    // Fully detailed results. They are too large for D1, so they are built by
+    // a queue consumer in this same Worker and kept in R2. Both must be
+    // created before the first deploy that has these bindings (see
+	                                                        // "Detailed results" in README.md).
 	"r2_buckets": [
-		{
-			"binding": "DETAILS",
-			"bucket_name": "rb-road-network-details"
-		},
-		{
-			"bucket_name": "rb-road-network-details",
-			"binding": "rb_road_network_details"
-		}
+	    {
+		"binding": "DETAILS",
+		"bucket_name": "rb-road-network-details"
+	    },
+	    {
+		"bucket_name": "rb-road-network-details",
+		"binding": "rb_road_network_details"
+	    }
 	],
-	"queues": {
-		"producers": [
-			{
-				"binding": "DETAIL_QUEUE",
-				"queue": "rb-road-network-details"
-			}
-		],
-		"consumers": [
-			{
-				"queue": "rb-road-network-details",
-				// One analysis per invocation, so each gets the full CPU limit.
-				"max_batch_size": 1,
-				"max_batch_timeout": 1,
-				"max_retries": 2
-			}
-		],
-		"consumers__added": []
-	},
-	"assets__added": {}
+    "queues": {
+	"producers": [
+	    {
+		"binding": "DETAIL_QUEUE",
+		"queue": "rb-road-network-details"
+	    }
+	],
+	"consumers": [
+	    {
+		"queue": "rb-road-network-details",
+		// One analysis per invocation, so each gets the full CPU limit.
+		    "max_batch_size": 1,
+		"max_batch_timeout": 1,
+		"max_retries": 2
+	    }
+	],
+	"consumers__added": []
+    },
+    "assets__added": {}
 }
