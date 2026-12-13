@@ -57,9 +57,17 @@ class FakeWorker:
         self.caller = None  # workspace of the request being handled
         self.read_only = set()  # workspaces that can be read but not changed
         self.fail_deletes = set()  # analysis ids whose delete fails
+        self.gone_before_delete = set()  # ids deleted elsewhere after the lookup
 
     def own(self, aid):
         return aid in self.analyses and self.analyses[aid]["workspace"] == self.caller
+
+    def resolve(self, aid):
+        """As the real Worker: a sample's id names the caller's copy of it."""
+        if self.own(aid):
+            return aid
+        copies = [k for k, a in self.analyses.items() if a.get("sample_id") == aid and self.own(k)]
+        return copies[0] if copies else aid
 
     def own_batch(self, bid):
         return bid in self.batches and self.batches[bid]["workspace"] == self.caller
@@ -72,6 +80,7 @@ class FakeWorker:
             "error": a.get("error"),
             "request": a["request"],
             "summary": None,
+            "batch_id": next((b for b, v in self.batches.items() if aid in v["ids"]), None),
             "sample_id": a.get("sample_id"),
             "created_at": "2026-12-10T15:42:00Z",
         }
@@ -106,6 +115,8 @@ class FakeWorker:
                 }
             if self.caller in self.read_only and method != "GET":
                 return 401, {"error": "Sign in with your Rocky Branches account to save."}
+        if parts[:2] == ["api", "analyses"] and len(parts) == 3:
+            parts[2] = self.resolve(parts[2])
         match (method, parts):
             case ("GET", ["api", "status"]):
                 # As the real Worker: one with workspaces always says so.
@@ -133,6 +144,9 @@ class FakeWorker:
             case ("DELETE", ["api", "analyses", aid]) if self.own(aid):
                 if aid in self.fail_deletes:
                     return 500, {"error": "internal error"}
+                if aid in self.gone_before_delete:
+                    del self.analyses[aid]
+                    return 404, {"error": "not found"}
                 del self.analyses[aid]
                 return 200, {"deleted": aid}
             case ("GET", ["api", "analyses", aid, "report.tex"]) if self.own(aid):
@@ -882,3 +896,53 @@ def test_delete_needs_an_id(worker):
     result = invoke(worker, "delete")
     assert result.exit_code == 2
     assert _deleted(worker) == []
+
+
+def test_delete_by_a_samples_id_deletes_this_workspaces_copy(worker, tmp_path):
+    copy = _run(worker, tmp_path, "Atlanta")
+    worker.analyses[copy]["sample_id"] = "s1"
+    result = invoke(worker, "delete", "-y", "s1", copy)
+    assert result.exit_code == 0, result.output
+    assert _deleted(worker) == [f"/api/analyses/{copy}"]
+    assert "Deleted 1 saved analysis." in result.output
+
+
+def test_delete_leaves_the_sites_of_a_batch_alone(worker, tmp_path):
+    mine = _run(worker, tmp_path, "Atlanta")
+    csv_file = tmp_path / "sites.csv"
+    csv_file.write_text("site,lat,lon\nRome,34.25,-85.16\n", encoding="utf-8")
+    assert invoke(worker, "batch", "--csv", str(csv_file), "-o", str(tmp_path)).exit_code == 0
+    (site,) = worker.batches["b1"]["ids"]
+    result = invoke(worker, "delete", "-y", mine, site)
+    assert result.exit_code == 1
+    assert f"{site} is a site of batch b1" in result.output
+    assert "nothing was deleted" in result.output
+    assert _deleted(worker) == []
+    assert {mine, site} <= set(worker.analyses)
+
+
+@pytest.mark.parametrize("empty", ["", "  "])
+def test_delete_refuses_an_empty_id(worker, tmp_path, empty):
+    aid = _run(worker, tmp_path, "Atlanta")
+    result = invoke(worker, "delete", "-y", aid, empty)
+    assert result.exit_code == 2
+    assert "an analysis id is empty; nothing was deleted" in result.output
+    assert _deleted(worker) == []
+    assert aid in worker.analyses
+
+
+def test_delete_counts_one_that_went_meanwhile_as_deleted(worker, tmp_path):
+    ids = [_run(worker, tmp_path, name) for name in ("Atlanta", "Macon")]
+    worker.gone_before_delete = {ids[0]}
+    result = invoke(worker, "delete", "-y", *ids)
+    assert result.exit_code == 0, result.output
+    assert "Deleted 2 saved analyses." in result.output
+    assert worker.analyses == {}
+
+
+def test_list_says_when_the_worker_lists_no_more(worker, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_module, "LIST_LIMIT", 2)
+    _run(worker, tmp_path, "Atlanta")
+    assert "newest" not in invoke(worker, "list").output
+    _run(worker, tmp_path, "Macon")
+    assert "These are the 2 newest" in invoke(worker, "list").output

@@ -98,8 +98,10 @@ rb-road-network delete <analysis id>...   # shows them and asks first; -y/--yes 
 ```
 
 `delete` removes analyses from your own workspace only, for good. If one of
-the ids is not there, it stops before deleting anything. On the map page, each
-analysis in the Saved list has a Delete button that asks in the same way.
+the ids is not there, it stops before deleting anything. The sites of a batch
+are not listed and not deleted one by one: delete the batch, on the map page.
+There, each analysis in the Saved list has a Delete button that asks in the
+same way.
 
 ### Workspaces
 

@@ -588,9 +588,14 @@ async function showAnalysis(record) {
   }
 }
 
+// Ids deleted from this page, so that one still on its way from the Worker
+// when it was deleted is not shown after all.
+const deletedAnalyses = new Set();
+
 async function loadAnalysis(id) {
   try {
     const record = await api(`/api/analyses/${id}`);
+    if (deletedAnalyses.has(record.id)) return;
     if (record.status !== "done") throw new Error("This analysis has not finished.");
     await showAnalysis(record);
   } catch (error) {
@@ -651,11 +656,16 @@ $("#copy-link").addEventListener("click", async (event) => {
   setTimeout(() => (button.textContent = "Copy link"), 1500);
 });
 
-// Take a deleted analysis off the screen, if it is the one shown.
+// Take a deleted analysis off the screen, if it is the one shown. The map
+// and the address are its own only while the address still names it: a
+// batch opened since then has drawn its sites there instead.
 function closeAnalysis(id) {
+  deletedAnalyses.add(id);
   if (!current || current.id !== id) return;
+  const onMap = location.hash === `#a/${linkId(current)}`;
   current = null;
   $("#result").hidden = true;
+  if (!onMap) return;
   clearOverlay();
   history.replaceState(null, "", location.pathname);
 }
@@ -730,7 +740,8 @@ function savedRow(a) {
     if (event.key === "Escape" && !yes.disabled) asking(false);
   });
   yes.addEventListener("click", async () => {
-    yes.disabled = no.disabled = true;
+    // It can no longer be opened either: showing it would race the delete.
+    yes.disabled = no.disabled = open.disabled = true;
     yes.textContent = "Deleting…";
     try {
       await api(`/api/analyses/${a.id}`, { method: "DELETE" });
@@ -738,22 +749,28 @@ function savedRow(a) {
       // Not found means it is already gone (deleted in another tab, say),
       // which is what was asked for.
       if (error.status !== 404) {
-        yes.disabled = no.disabled = false;
+        yes.disabled = no.disabled = open.disabled = false;
         yes.textContent = "Delete";
         asking(false);
         showError(problem, `Not deleted: ${error.message}`);
         return;
       }
     }
+    closeAnalysis(a.id);
     const list = row.parentNode;
-    // Keep the keyboard's place in the list: the next row, or the one before.
+    if (!list) {
+      // The list was drawn again meanwhile, perhaps with this one still in
+      // it: draw it once more, now without.
+      if (!$("#tab-saved").hidden) refreshSaved();
+      return;
+    }
+    // Keep the keyboard's place in the list: the next row, or the one
+    // before, or the tab itself when this was the last one.
     const neighbour = row.nextElementSibling || row.previousElementSibling;
     row.remove();
-    closeAnalysis(a.id);
-    if (!list) return;
     if (!list.children.length) list.append(nothingSaved());
     const next = neighbour && neighbour.querySelector("button.open");
-    if (next) next.focus();
+    (next || $('.tabs [data-tab="saved"]')).focus();
   });
   return row;
 }

@@ -35,6 +35,7 @@ DEFAULT_OUTPUT_DIR = "output"
 DETAIL_SUFFIX = "-detail.geojson"
 DEFAULT_DETAIL_TIMEOUT_S = 1800
 POLL_S = 5.0
+LIST_LIMIT = 100  # the most saved analyses the Worker lists
 
 
 def _stem(label, fallback):
@@ -510,6 +511,12 @@ def list_saved(client):
         return
     for record in saved:
         click.echo(_saved_line(record))
+    if len(saved) >= LIST_LIMIT:
+        click.secho(
+            f"These are the {LIST_LIMIT} newest; the Worker lists no more than that.",
+            fg="yellow",
+            err=True,
+        )
 
 
 @cli.command()
@@ -522,14 +529,22 @@ def delete(client, analysis_ids, yes):
     Take the ids from `rb-road-network list`. The command shows what it is
     about to delete and asks first; --yes skips the question, for scripts.
     Only analyses of your own workspace can be deleted, and a deleted one
-    cannot be brought back.
+    cannot be brought back. The sites of a batch are not deleted one by one:
+    delete the batch, on the map page.
     """
     # Look every one up first, so that a mistyped id stops the command
     # before anything is deleted.
     found = {}
     try:
         for analysis_id in analysis_ids:
+            if not analysis_id.strip():
+                raise click.UsageError("an analysis id is empty; nothing was deleted")
             record = client.analysis(analysis_id)
+            if record.get("batch_id"):
+                raise click.ClickException(
+                    f"{analysis_id} is a site of batch {record['batch_id']}, which is deleted "
+                    "as a whole on the map page; nothing was deleted."
+                )
             found[record["id"]] = record
     except ApiError as exc:
         if exc.status == 404:
@@ -557,7 +572,13 @@ def delete(client, analysis_ids, yes):
     deleted = 0
     try:
         for analysis_id in found:
-            client.delete_analysis(analysis_id)
+            try:
+                client.delete_analysis(analysis_id)
+            except ApiError as exc:
+                # Gone since it was looked up (deleted on the map page, say),
+                # which is what was asked for.
+                if exc.status != 404:
+                    raise
             deleted += 1
     except ApiError as exc:
         raise click.ClickException(f"{exc} (deleted {deleted} of {len(found)})") from None
