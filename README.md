@@ -89,7 +89,19 @@ An interrupted batch continues with
 sites again.
 
 Every run is stored by the Worker, and each command prints a link that opens
-it on the map page.
+it on the map page. To see what is stored, and to remove what you no longer
+need:
+
+```bash
+rb-road-network list                      # saved analyses, newest first, with their ids
+rb-road-network delete <analysis id>...   # shows them and asks first; -y/--yes skips the question
+```
+
+`delete` removes analyses from your own workspace only, for good. If one of
+the ids is not there, it stops before deleting anything. The sites of a batch
+are not listed and not deleted one by one: delete the batch, on the map page.
+There, each analysis in the Saved list has a Delete button that asks in the
+same way.
 
 ### Workspaces
 

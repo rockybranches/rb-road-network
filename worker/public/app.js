@@ -588,9 +588,14 @@ async function showAnalysis(record) {
   }
 }
 
+// Ids deleted from this page, so that one still on its way from the Worker
+// when it was deleted is not shown after all.
+const deletedAnalyses = new Set();
+
 async function loadAnalysis(id) {
   try {
     const record = await api(`/api/analyses/${id}`);
+    if (deletedAnalyses.has(record.id)) return;
     if (record.status !== "done") throw new Error("This analysis has not finished.");
     await showAnalysis(record);
   } catch (error) {
@@ -651,44 +656,131 @@ $("#copy-link").addEventListener("click", async (event) => {
   setTimeout(() => (button.textContent = "Copy link"), 1500);
 });
 
+// Take a deleted analysis off the screen, if it is the one shown. The map
+// and the address are its own only while the address still names it: a
+// batch opened since then has drawn its sites there instead.
+function closeAnalysis(id) {
+  deletedAnalyses.add(id);
+  if (!current || current.id !== id) return;
+  const onMap = location.hash === `#a/${linkId(current)}`;
+  current = null;
+  $("#result").hidden = true;
+  if (!onMap) return;
+  clearOverlay();
+  history.replaceState(null, "", location.pathname);
+}
+
 $("#delete-analysis").addEventListener("click", async () => {
-  if (!current || !confirm(`Delete the saved analysis "${siteName(current.request)}"?`)) return;
+  const record = current;
+  if (!record || !confirm(`Delete the saved analysis "${siteName(record.request)}"?`)) return;
   try {
-    await api(`/api/analyses/${current.id}`, { method: "DELETE" });
+    await api(`/api/analyses/${record.id}`, { method: "DELETE" });
   } catch (error) {
     showError($("#form-error"), error.message);
     return;
   }
-  current = null;
-  $("#result").hidden = true;
-  clearOverlay();
-  history.replaceState(null, "", location.pathname);
+  closeAnalysis(record.id);
 });
 
 // -------------------------------------------------------------- saved
+
+const nothingSaved = () => el("li", { className: "muted" }, "Nothing saved yet.");
+
+// One saved analysis in the list: a button that shows it and, for whoever
+// can save, a Delete button. Delete asks first, in the row itself. The
+// question opens on a line of its own with Cancel in focus, and the Delete
+// button stays where it was, switched off, so that a second press of the
+// same key or the same spot neither deletes nor lands on something else.
+function savedRow(a) {
+  const name = siteName(a.request);
+  const open = el(
+    "button",
+    { type: "button", className: "open" },
+    el("strong", {}, name, ...(a.sample_id ? [" ", sampleTag()] : [])),
+    el(
+      "small",
+      {},
+      `${when(a.created_at)} · ${fmt(a.request.radius_m / 1000, 1)} km · ` +
+        `${fmt(a.summary.counties)} counties · ${fmt(a.summary.population_target)} people`,
+    ),
+  );
+  open.addEventListener("click", () => loadAnalysis(a.id));
+  const row = el("li", { className: "saved-row" }, open);
+  // A visitor who is not signed in only looks; the Worker would refuse.
+  if (readOnly) return row;
+
+  const ask = el("button", { type: "button", className: "danger row-delete" }, "Delete");
+  ask.setAttribute("aria-label", `Delete ${name}`);
+  const problem = el("p", { className: "error", hidden: true });
+  problem.setAttribute("role", "alert");
+  const yes = el("button", { type: "button", className: "danger" }, "Delete");
+  const no = el("button", { type: "button" }, "Cancel");
+  const question = el(
+    "div",
+    { className: "row-confirm", hidden: true },
+    el("span", {}, `Delete “${name}”? This can’t be undone.`),
+    yes,
+    no,
+  );
+  question.setAttribute("role", "group");
+  question.setAttribute("aria-label", `Delete ${name}?`);
+  row.append(ask, question, problem);
+
+  const asking = (on) => {
+    ask.disabled = on;
+    question.hidden = !on;
+    (on ? no : ask).focus();
+  };
+  ask.addEventListener("click", () => {
+    showError(problem, "");
+    asking(true);
+  });
+  no.addEventListener("click", () => asking(false));
+  question.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !yes.disabled) asking(false);
+  });
+  yes.addEventListener("click", async () => {
+    // It can no longer be opened either: showing it would race the delete.
+    yes.disabled = no.disabled = open.disabled = true;
+    yes.textContent = "Deleting…";
+    try {
+      await api(`/api/analyses/${a.id}`, { method: "DELETE" });
+    } catch (error) {
+      // Not found means it is already gone (deleted in another tab, say),
+      // which is what was asked for.
+      if (error.status !== 404) {
+        yes.disabled = no.disabled = open.disabled = false;
+        yes.textContent = "Delete";
+        asking(false);
+        showError(problem, `Not deleted: ${error.message}`);
+        return;
+      }
+    }
+    closeAnalysis(a.id);
+    const list = row.parentNode;
+    if (!list) {
+      // The list was drawn again meanwhile, perhaps with this one still in
+      // it: draw it once more, now without.
+      if (!$("#tab-saved").hidden) refreshSaved();
+      return;
+    }
+    // Keep the keyboard's place in the list: the next row, or the one
+    // before, or the tab itself when this was the last one.
+    const neighbour = row.nextElementSibling || row.previousElementSibling;
+    row.remove();
+    if (!list.children.length) list.append(nothingSaved());
+    const next = neighbour && neighbour.querySelector("button.open");
+    (next || $('.tabs [data-tab="saved"]')).focus();
+  });
+  return row;
+}
 
 async function refreshSaved() {
   const list = $("#saved-list");
   try {
     const { analyses } = await api("/api/analyses");
-    list.replaceChildren(
-      ...analyses.map((a) => {
-        const button = el(
-          "button",
-          { type: "button" },
-          el("strong", {}, siteName(a.request), ...(a.sample_id ? [" ", sampleTag()] : [])),
-          el(
-            "small",
-            {},
-            `${when(a.created_at)} · ${fmt(a.request.radius_m / 1000, 1)} km · ` +
-              `${fmt(a.summary.counties)} counties · ${fmt(a.summary.population_target)} people`,
-          ),
-        );
-        button.addEventListener("click", () => loadAnalysis(a.id));
-        return el("li", {}, button);
-      }),
-    );
-    if (!analyses.length) list.append(el("li", { className: "muted" }, "Nothing saved yet."));
+    list.replaceChildren(...analyses.map(savedRow));
+    if (!analyses.length) list.append(nothingSaved());
   } catch (error) {
     list.replaceChildren(el("li", { className: "error" }, error.message));
   }

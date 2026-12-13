@@ -8,6 +8,8 @@ CSV of sites), print the result and save the report files.
     rb-road-network batch --csv batch_inputs.csv
     rb-road-network batch --resume BATCH_ID
     rb-road-network detail ANALYSIS_ID
+    rb-road-network list
+    rb-road-network delete ANALYSIS_ID
 
     rb-road-network workspace
 
@@ -33,6 +35,7 @@ DEFAULT_OUTPUT_DIR = "output"
 DETAIL_SUFFIX = "-detail.geojson"
 DEFAULT_DETAIL_TIMEOUT_S = 1800
 POLL_S = 5.0
+LIST_LIMIT = 100  # the most saved analyses the Worker lists
 
 
 def _stem(label, fallback):
@@ -470,6 +473,116 @@ def detail(client, analysis_id, output, timeout):
         raise click.ClickException(str(exc)) from None
     if problems:
         sys.exit(1)
+
+
+def _saved_line(record):
+    """One saved analysis on a line: id, day saved, name, and its size."""
+    request = record["request"]
+    name = request.get("label") or f"{request['lat']:.4f}, {request['lon']:.4f}"
+    if record.get("sample_id"):
+        name += " (sample)"
+    parts = [record["id"], (record.get("created_at") or "")[:10], name]
+    if request.get("radius_m") is not None:
+        parts.append(f"{request['radius_m'] / 1000:g} km")
+    summary = record.get("summary")
+    if summary:
+        parts.append(
+            f"{summary['counties']} counties, {_people(summary['population_target'])} people"
+        )
+    elif record.get("status") and record["status"] != "done":
+        parts.append(record["status"])
+    return "  ".join(part for part in parts if part)
+
+
+@cli.command("list")
+@click.pass_obj
+def list_saved(client):
+    """List the saved analyses of the workspace, newest first.
+
+    Each line starts with the analysis id, which `detail` and `delete` take.
+    The sites of a batch are not listed; see the batch on the map page.
+    """
+    try:
+        saved = client.analyses()
+    except ApiError as exc:
+        raise click.ClickException(str(exc)) from None
+    if not saved:
+        click.echo("Nothing saved yet.")
+        return
+    for record in saved:
+        click.echo(_saved_line(record))
+    if len(saved) >= LIST_LIMIT:
+        click.secho(
+            f"These are the {LIST_LIMIT} newest; the Worker lists no more than that.",
+            fg="yellow",
+            err=True,
+        )
+
+
+@cli.command()
+@click.argument("analysis_ids", metavar="ANALYSIS_ID...", nargs=-1, required=True)
+@click.option("-y", "--yes", is_flag=True, help="Delete without asking first.")
+@click.pass_obj
+def delete(client, analysis_ids, yes):
+    """Delete saved analyses from the workspace, for good.
+
+    Take the ids from `rb-road-network list`. The command shows what it is
+    about to delete and asks first; --yes skips the question, for scripts.
+    Only analyses of your own workspace can be deleted, and a deleted one
+    cannot be brought back. The sites of a batch are not deleted one by one:
+    delete the batch, on the map page.
+    """
+    # Look every one up first, so that a mistyped id stops the command
+    # before anything is deleted.
+    found = {}
+    try:
+        for analysis_id in analysis_ids:
+            if not analysis_id.strip():
+                raise click.UsageError("an analysis id is empty; nothing was deleted")
+            record = client.analysis(analysis_id)
+            if record.get("batch_id"):
+                raise click.ClickException(
+                    f"{analysis_id} is a site of batch {record['batch_id']}, which is deleted "
+                    "as a whole on the map page; nothing was deleted."
+                )
+            found[record["id"]] = record
+    except ApiError as exc:
+        if exc.status == 404:
+            raise click.ClickException(
+                f"{analysis_id} is not a saved analysis of this workspace; nothing was deleted. "
+                "See: rb-road-network list"
+            ) from None
+        raise click.ClickException(str(exc)) from None
+    try:
+        # Older guest keys read their workspace but cannot change it. Say so
+        # here, before the question, rather than after a yes.
+        if client.workspace_key() is not None and client.workspace().get("read_only"):
+            raise click.ClickException(
+                "this key opens its workspace to look at only, so nothing can be deleted "
+                "with it. Sign in on the map page with your Rocky Branches account and "
+                "make a command-line key under Your workspace."
+            )
+    except ApiError as exc:
+        raise click.ClickException(str(exc)) from None
+    for record in found.values():
+        click.echo(_saved_line(record))
+    if not yes:
+        what = "this saved analysis" if len(found) == 1 else f"these {len(found)} saved analyses"
+        click.confirm(f"Delete {what}? This cannot be undone", abort=True)
+    deleted = 0
+    try:
+        for analysis_id in found:
+            try:
+                client.delete_analysis(analysis_id)
+            except ApiError as exc:
+                # Gone since it was looked up (deleted on the map page, say),
+                # which is what was asked for.
+                if exc.status != 404:
+                    raise
+            deleted += 1
+    except ApiError as exc:
+        raise click.ClickException(f"{exc} (deleted {deleted} of {len(found)})") from None
+    click.echo(f"Deleted {deleted} saved " + ("analysis." if deleted == 1 else "analyses."))
 
 
 if __name__ == "__main__":

@@ -173,6 +173,31 @@ tr.clickable:hover { background: var(--panel); }
 .list strong { display: block; }
 .list small { color: var(--muted); }
 
+/* A saved analysis: the button that shows it, then Delete. The question
+   Delete asks, and anything that went wrong, take a line of their own. */
+.list .saved-row { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin-bottom: 6px; }
+.list .saved-row button { margin-bottom: 0; }
+.list .saved-row .open { flex: 1 1 0; width: auto; min-width: 0; overflow-wrap: anywhere; }
+.list .saved-row .row-delete,
+.list .row-confirm button { flex: none; width: auto; text-align: center; border-color: var(--line); }
+.list .saved-row .row-delete { background: none; border-color: transparent; }
+.list .saved-row .row-delete:hover { border-color: var(--line); }
+.list .row-confirm {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.list .row-confirm span { flex: 1 1 12em; overflow-wrap: anywhere; }
+.list .row-confirm button { background: var(--bg); }
+.list .row-confirm[hidden] { display: none; }
+.list .saved-row .error { flex: 1 1 100%; margin: 0; }
+
 /* Marks a saved analysis or batch that came with the workspace. */
 .tag {
   display: inline-block;
