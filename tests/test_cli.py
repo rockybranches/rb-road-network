@@ -55,6 +55,8 @@ class FakeWorker:
         self.has_workspaces = True  # False: a Worker from before workspaces
         self.keys = {}  # workspace key -> workspace id
         self.caller = None  # workspace of the request being handled
+        self.read_only = set()  # workspaces that can be read but not changed
+        self.fail_deletes = set()  # analysis ids whose delete fails
 
     def own(self, aid):
         return aid in self.analyses and self.analyses[aid]["workspace"] == self.caller
@@ -70,6 +72,8 @@ class FakeWorker:
             "error": a.get("error"),
             "request": a["request"],
             "summary": None,
+            "sample_id": a.get("sample_id"),
+            "created_at": "2026-12-10T15:42:00Z",
         }
         if a["status"] == "done":
             out["summary"] = {
@@ -95,7 +99,13 @@ class FakeWorker:
             if self.caller is None:
                 return 401, {"error": "unknown workspace key"}
             if (method, parts) == ("GET", ["api", "workspace"]):
-                return 200, {"id": self.caller, "sample": False}
+                return 200, {
+                    "id": self.caller,
+                    "sample": False,
+                    "read_only": self.caller in self.read_only,
+                }
+            if self.caller in self.read_only and method != "GET":
+                return 401, {"error": "Sign in with your Rocky Branches account to save."}
         match (method, parts):
             case ("GET", ["api", "status"]):
                 # As the real Worker: one with workspaces always says so.
@@ -113,8 +123,18 @@ class FakeWorker:
                 aid = f"a{len(self.analyses) + 1}"
                 self.analyses[aid] = {"status": "done", "request": body, "workspace": self.caller}
                 return 201, self.record(aid, full=True)
+            case ("GET", ["api", "analyses"]):
+                # As the real Worker: newest first, without the sites of batches.
+                in_batches = {a for b in self.batches.values() for a in b["ids"]}
+                mine = [a for a in self.analyses if self.own(a) and a not in in_batches]
+                return 200, {"analyses": [self.record(a) for a in reversed(mine)]}
             case ("GET", ["api", "analyses", aid]) if self.own(aid):
                 return 200, self.record(aid, full=True)
+            case ("DELETE", ["api", "analyses", aid]) if self.own(aid):
+                if aid in self.fail_deletes:
+                    return 500, {"error": "internal error"}
+                del self.analyses[aid]
+                return 200, {"deleted": aid}
             case ("GET", ["api", "analyses", aid, "report.tex"]) if self.own(aid):
                 return 200, "\\begin{tabular}\n"
             case ("GET", ["api", "analyses", aid, "area.geojson"]) if self.own(aid):
@@ -192,7 +212,7 @@ def worker():
             self.end_headers()
             self.wfile.write(data)
 
-        do_GET = do_POST = _serve
+        do_GET = do_POST = do_DELETE = _serve
 
         def log_message(self, *args):
             pass
@@ -726,3 +746,139 @@ def test_a_worker_from_before_workspaces_still_works(worker, tmp_path, config_di
     assert not (config_dir / "workspaces.json").exists()
     shown = invoke(worker, "workspace")
     assert shown.exit_code == 0 and "has no workspaces" in shown.output
+
+
+def _run(worker, tmp_path, name):
+    """Run and save an analysis; returns its id."""
+    before = set(worker.analyses)
+    result = invoke(
+        worker, "run", "--lat", "33.7", "--lon", "-84.4", "--name", name,
+        "-f", str(tmp_path / f"{name}.tex"),
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    (aid,) = set(worker.analyses) - before
+    return aid
+
+
+def _someone_elses(worker):
+    """Save an analysis in another workspace; returns its id."""
+    worker.keys["rbw_someone_else"] = "w-else"
+    other = Client(worker.url, workspace_key="rbw_someone_else")
+    return other.create_analysis({"lat": 1, "lon": 2, "label": "Theirs"})["id"]
+
+
+def _deleted(worker):
+    return [r[1] for r in worker.requests if r[0] == "DELETE"]
+
+
+def test_list_shows_the_saved_analyses_newest_first(worker, tmp_path):
+    first = _run(worker, tmp_path, "Atlanta")
+    second = _run(worker, tmp_path, "Macon")
+    worker.analyses[first]["sample_id"] = "s1"
+    result = invoke(worker, "list")
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines == [
+        f"{second}  2026-12-10  Macon  75 km  2 counties, 3,600 people",
+        f"{first}  2026-12-10  Atlanta (sample)  75 km  2 counties, 3,600 people",
+    ]
+
+
+def test_list_leaves_out_the_sites_of_batches_and_other_workspaces(worker, tmp_path):
+    mine = _run(worker, tmp_path, "Atlanta")
+    csv_file = tmp_path / "sites.csv"
+    csv_file.write_text("site,lat,lon\nRome,34.25,-85.16\n", encoding="utf-8")
+    assert invoke(worker, "batch", "--csv", str(csv_file), "-o", str(tmp_path)).exit_code == 0
+    _someone_elses(worker)
+    result = invoke(worker, "list")
+    assert [line.split()[0] for line in result.output.splitlines()] == [mine]
+
+
+def test_list_with_nothing_saved(worker):
+    result = invoke(worker, "list")
+    assert result.exit_code == 0
+    assert "Nothing saved yet." in result.output
+
+
+def test_delete_asks_first_and_deletes_on_yes(worker, tmp_path):
+    aid = _run(worker, tmp_path, "Atlanta")
+    kept = _run(worker, tmp_path, "Macon")
+    result = CliRunner().invoke(cli, ["--url", worker.url, "delete", aid], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert f"{aid}  2026-12-10  Atlanta" in result.output
+    assert "Delete this saved analysis? This cannot be undone" in result.output
+    assert "Deleted 1 saved analysis." in result.output
+    assert _deleted(worker) == [f"/api/analyses/{aid}"]
+    assert set(worker.analyses) == {kept}
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", ""])
+def test_delete_does_nothing_without_a_yes(worker, tmp_path, answer):
+    aid = _run(worker, tmp_path, "Atlanta")
+    result = CliRunner().invoke(cli, ["--url", worker.url, "delete", aid], input=answer)
+    assert result.exit_code == 1
+    assert "Deleted" not in result.output
+    assert _deleted(worker) == []
+    assert aid in worker.analyses
+
+
+def test_delete_with_yes_does_not_ask_and_takes_several(worker, tmp_path):
+    ids = [_run(worker, tmp_path, name) for name in ("Atlanta", "Macon", "Rome")]
+    result = invoke(worker, "delete", "--yes", ids[0], ids[2])
+    assert result.exit_code == 0, result.output
+    assert "cannot be undone" not in result.output
+    assert "Deleted 2 saved analyses." in result.output
+    assert set(worker.analyses) == {ids[1]}
+
+
+def test_delete_names_an_id_once_when_it_is_given_twice(worker, tmp_path):
+    aid = _run(worker, tmp_path, "Atlanta")
+    result = invoke(worker, "delete", "-y", aid, aid)
+    assert result.exit_code == 0, result.output
+    assert _deleted(worker) == [f"/api/analyses/{aid}"]
+    assert "Deleted 1 saved analysis." in result.output
+
+
+def test_delete_stops_before_deleting_anything_when_an_id_is_unknown(worker, tmp_path):
+    aid = _run(worker, tmp_path, "Atlanta")
+    result = invoke(worker, "delete", "-y", aid, "nope")
+    assert result.exit_code == 1
+    assert "nope is not a saved analysis of this workspace; nothing was deleted" in result.output
+    assert _deleted(worker) == []
+    assert aid in worker.analyses
+
+
+def test_delete_cannot_reach_another_workspaces_analysis(worker, tmp_path):
+    _run(worker, tmp_path, "Mine")
+    theirs = _someone_elses(worker)
+    result = invoke(worker, "delete", "-y", theirs)
+    assert result.exit_code == 1
+    assert "not a saved analysis of this workspace" in result.output
+    assert _deleted(worker) == []
+    assert theirs in worker.analyses
+
+
+def test_delete_with_a_key_that_only_reads_says_so_before_asking(worker, tmp_path):
+    aid = _run(worker, tmp_path, "Atlanta")
+    worker.read_only = set(worker.keys.values())
+    result = CliRunner().invoke(cli, ["--url", worker.url, "delete", aid], input="y\n")
+    assert result.exit_code == 1
+    assert "to look at only" in result.output
+    assert "cannot be undone" not in result.output
+    assert _deleted(worker) == []
+    assert aid in worker.analyses
+
+
+def test_delete_reports_how_far_it_got_when_the_worker_fails(worker, tmp_path):
+    ids = [_run(worker, tmp_path, name) for name in ("Atlanta", "Macon")]
+    worker.fail_deletes = {ids[1]}
+    result = invoke(worker, "delete", "-y", *ids)
+    assert result.exit_code == 1
+    assert "internal error (deleted 1 of 2)" in result.output
+    assert set(worker.analyses) == {ids[1]}
+
+
+def test_delete_needs_an_id(worker):
+    result = invoke(worker, "delete")
+    assert result.exit_code == 2
+    assert _deleted(worker) == []

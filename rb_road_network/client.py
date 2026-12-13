@@ -363,8 +363,16 @@ class Client:
     def create_analysis(self, params):
         return self._json("POST", "/api/analyses", params)
 
+    def analyses(self):
+        """The workspace's saved stand-alone analyses, newest first."""
+        return self._json("GET", "/api/analyses")["analyses"]
+
     def analysis(self, analysis_id):
         return self._json("GET", f"/api/analyses/{quote(analysis_id, safe='')}")
+
+    def delete_analysis(self, analysis_id):
+        """Delete a saved analysis of this workspace; returns the id deleted."""
+        return self._json("DELETE", f"/api/analyses/{quote(analysis_id, safe='')}")["deleted"]
 
     def run_pending(self, analysis_id):
         return self._json("POST", f"/api/analyses/{quote(analysis_id, safe='')}/run")
