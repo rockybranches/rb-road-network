@@ -13,45 +13,19 @@ D1_BUILD="$ROOT/build/d1"
 DATASETS=(roads counties population)
 ASSUME_YES="${RB_YES:-}"
 
-# ---------------------------------------------------------------- output --
+# ----------------------------------------------------------- shared lib --
 
-if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-  BOLD=$'\e[1m' DIM=$'\e[2m' RESET=$'\e[0m'
-  ORANGE=$'\e[38;5;208m' GREEN=$'\e[38;5;78m' RED=$'\e[38;5;203m'
-  YELLOW=$'\e[38;5;221m' BLUE=$'\e[38;5;75m'
-else
-  BOLD="" DIM="" RESET="" ORANGE="" GREEN="" RED="" YELLOW="" BLUE=""
+# step, ok, warn, die, run, confirm, parse_yes, banner, print_commands and the
+# colours come from rocapp/devkit's shell library, vendored unchanged at
+# scripts/devkit-shell.sh. The nix-built `rb` has it prepended (flake.nix);
+# from a checkout it is sourced here. Update it with:
+#   cp "$(dk shell path)" scripts/devkit-shell.sh
+TOOL="rb"
+ARGS_WIDTH=24
+if ! declare -F confirm >/dev/null; then
+  # shellcheck disable=SC1090,SC1091
+  source "$(dirname "${BASH_SOURCE[0]}")/devkit-shell.sh"
 fi
-
-have_gum() { command -v gum >/dev/null 2>&1; }
-interactive() { [[ -t 0 && -t 1 ]]; }
-
-step() { printf '\n%s▸ %s%s\n' "$BOLD$ORANGE" "$*" "$RESET"; }
-ok() { printf '%s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
-warn() { printf '%s!%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
-die() {
-  printf '%s✗%s %s\n' "$RED" "$RESET" "$*" >&2
-  exit 1
-}
-
-# Print a command, then run it.
-run() {
-  printf '%s$ %s%s\n' "$DIM" "$*" "$RESET"
-  "$@"
-}
-
-# Ask before anything that changes the deployed Worker or its database.
-confirm() {
-  [[ -n "$ASSUME_YES" ]] && return 0
-  interactive || die "$1 Refusing without a terminal; pass --yes to go ahead."
-  if have_gum; then
-    gum confirm --default=false "$1"
-  else
-    local answer
-    read -r -p "$1 [y/N] " answer
-    [[ "$answer" == [yY]* ]]
-  fi
-}
 
 # ------------------------------------------------------------- execution --
 
@@ -60,18 +34,6 @@ confirm() {
 worker_uv() { (cd "$WORKER" && run env -u VIRTUAL_ENV uv "$@"); }
 root_uv() { (cd "$ROOT" && run env -u VIRTUAL_ENV uv "$@"); }
 pywrangler() { worker_uv run pywrangler "$@"; }
-
-# Take --yes / -y out of the arguments; what is left lands in ARGS.
-parse_yes() {
-  ARGS=()
-  local arg
-  for arg in "$@"; do
-    case "$arg" in
-      -y | --yes) ASSUME_YES=1 ;;
-      *) ARGS+=("$arg") ;;
-    esac
-  done
-}
 
 # "local" or "remote", as the flag wrangler's d1 commands take.
 d1_target() {
@@ -256,31 +218,9 @@ COMMANDS=(
   "menu||Pick a command from a list"
 )
 
-banner() {
-  local title="rb-road-network" tagline="Cloudflare Worker · command-line client · data tools"
-  if have_gum && [[ -n "$RESET" ]]; then
-    gum style --border rounded --border-foreground 208 --padding "0 2" --margin "1 0 0 0" \
-      "$BOLD$ORANGE$title$RESET" "$DIM$tagline$RESET"
-  else
-    printf '\n%s\n%s\n' "$title" "$tagline"
-  fi
-}
-
 usage() {
-  local entry name rest args desc
-  banner
-  for entry in "${COMMANDS[@]}"; do
-    if [[ "$entry" != *"|"* ]]; then
-      printf '\n %s%s%s\n' "$BOLD" "$entry" "$RESET"
-      continue
-    fi
-    name="${entry%%|*}"
-    rest="${entry#*|}"
-    args="${rest%|*}"
-    desc="${rest##*|}"
-    printf '   %srb %-9s%s%s%-24s%s %s\n' \
-      "$ORANGE" "$name" "$RESET" "$BLUE" "$args" "$RESET" "$desc"
-  done
+  banner "rb-road-network" "Cloudflare Worker · command-line client · data tools"
+  print_commands
   printf '\n %sdeploy, migrate remote and data remote ask first; --yes skips the question.%s\n\n' \
     "$DIM" "$RESET"
 }
