@@ -14,7 +14,7 @@ src="${1:-$here/../../rb-viz}"
 rev="${2:-origin/master}"
 dest="$here/public/vendor"
 
-if [ ! -d "$src/.git" ]; then
+if [ ! -e "$src/.git" ]; then  # a worktree or submodule has a .git file, not a directory
   src="$(mktemp -d)"
   trap 'rm -rf "$src"' EXIT
   git clone --quiet https://github.com/rockybranches/rb-viz "$src"
