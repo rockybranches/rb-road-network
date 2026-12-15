@@ -7,6 +7,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%2314524b'/%3E%3Cpath fill='%23f7f5f0' d='M6 40 16.5 26.5 24 34l7-10L42 40z'/%3E%3Cg fill='none' stroke='%23e8a765' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M24 33V13M24 27l-8-8v-3M24 22l7.5-7.5'/%3E%3C/g%3E%3Cg fill='%23e8a765'%3E%3Ccircle cx='24' cy='10' r='3.4'/%3E%3Ccircle cx='16' cy='13' r='3.4'/%3E%3Ccircle cx='33' cy='13' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="stylesheet" href="/vendor/rb-viz.css">
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -62,7 +63,7 @@
         <h2 id="result-title"></h2>
         <p id="result-meta" class="muted"></p>
         <ul id="result-warnings" class="warnings"></ul>
-        <dl id="result-stats" class="stats"></dl>
+        <div id="result-stats"></div>
         <div class="actions">
           <a id="dl-tex" class="button" download>LaTeX table</a>
           <a id="dl-geojson" class="button" download>Area GeoJSON</a>
@@ -185,6 +186,7 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="/vendor/rb-viz.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

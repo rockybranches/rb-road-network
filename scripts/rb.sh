@@ -94,6 +94,7 @@ cmd_check() {
   worker_uv run pytest tests ../tools/ingest/tests
   step "Map page script"
   run node --check "$WORKER/public/app.js"
+  run node --check "$WORKER/public/vendor/rb-viz.js"
   step "Bundle the Worker (dry run)"
   pywrangler deploy --dry-run
   ok "Ready to deploy."
