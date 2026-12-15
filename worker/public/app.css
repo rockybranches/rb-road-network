@@ -1,15 +1,57 @@
-/* The map page's own layout and forms. Colours, the map legend, button and
-   site label, stat tiles and notices come from rb-viz (vendor/rb-viz.css,
-   loaded before this file); see worker/scripts/sync-rb-viz.sh. */
+/* The map page's own layout and forms. The map legend, button and site
+   label, stat tiles and notices come from rb-viz (vendor/rb-viz.css, loaded
+   before this file); see worker/scripts/sync-rb-viz.sh.
 
+   The page's colours are those of github.com/rockybranches/rb-brand
+   (tokens.css), set here on rb-viz's token names so that the shared
+   components take them too. Change them there, then copy the change here. */
 :root {
-  --danger: #b3261e;
+  --surface: #fffdf9;
+  --surface-2: #efebe3;
+  --ink: #1b211f;
+  --ink-2: #626b66;
+  --muted: #626b66;
+  --border: #ddd7cb;
+  --axis: #ddd7cb;
+  --accent: #14524b;
   --accent-ink: #ffffff;
+  --copper: #a8501c;
+  --danger: #a3271f;
+  --warn-bg: #fbf0d4;
+  --warn-text: #5c4300;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --danger: #ff8a80; --accent-ink: #0d1117; }
+  :root:not([data-theme="light"]) {
+    --surface: #1a201e;
+    --surface-2: #232b28;
+    --ink: #e9ece8;
+    --ink-2: #8f9a94;
+    --muted: #8f9a94;
+    --border: #323c38;
+    --axis: #323c38;
+    --accent: #6fc7b8;
+    --accent-ink: #0b1f1c;
+    --copper: #e0a060;
+    --danger: #f08a80;
+    --warn-bg: #3a2e12;
+    --warn-text: #f0cf8a;
+  }
 }
-:root[data-theme="dark"] { --danger: #ff8a80; --accent-ink: #0d1117; }
+:root[data-theme="dark"] {
+  --surface: #1a201e;
+  --surface-2: #232b28;
+  --ink: #e9ece8;
+  --ink-2: #8f9a94;
+  --muted: #8f9a94;
+  --border: #323c38;
+  --axis: #323c38;
+  --accent: #6fc7b8;
+  --accent-ink: #0b1f1c;
+  --copper: #e0a060;
+  --danger: #f08a80;
+  --warn-bg: #3a2e12;
+  --warn-text: #f0cf8a;
+}
 
 html, body { height: 100%; }
 
@@ -33,7 +75,12 @@ body {
 
 main#map { max-width: none; height: auto; min-height: 0; margin: 0; padding: 0; border-radius: 0; }
 
-h1 { font-size: 18px; margin: 0 0 2px; letter-spacing: 0; }
+h1 { font-size: 18px; margin: 0; letter-spacing: -0.01em; }
+.brand { display: flex; align-items: center; gap: 10px; margin-bottom: 2px; }
+.rb-mark { width: 30px; height: 30px; flex: none; }
+.rb-mark .rock { fill: var(--accent); }
+.rb-mark .branch { stroke: var(--copper); }
+.rb-mark .node { fill: var(--copper); }
 h2 { font-size: 15px; margin: 20px 0 6px; }
 p { margin: 6px 0; }
 
@@ -97,10 +144,10 @@ details summary { cursor: pointer; color: var(--ink-2); margin-bottom: 8px; }
   cursor: pointer;
 }
 
-/* The display rule above would otherwise override the hidden attribute. */
-#side button[hidden], .button[hidden] { display: none; }
+/* The display rules above would otherwise override the hidden attribute. */
+#side button[hidden], .button[hidden], form[hidden], label[hidden], .actions[hidden] { display: none; }
 #side button:disabled { opacity: 0.6; cursor: default; }
-#side button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+#side button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 #side button.danger { color: var(--danger); }
 #side button.link { border: 0; background: none; padding: 0; color: var(--accent); }
 
@@ -137,6 +184,49 @@ tfoot td { font-weight: 600; border-bottom: 0; }
 #side .list button:hover { border-color: var(--axis); }
 .list strong { display: block; }
 
+/* A saved analysis: the button that shows it, then Delete. The question
+   Delete asks, and anything that went wrong, take a line of their own. */
+.list .saved-row { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin-bottom: 6px; }
+#side .list .saved-row button { margin-bottom: 0; }
+#side .list .saved-row .open { flex: 1 1 0; width: auto; min-width: 0; overflow-wrap: anywhere; }
+#side .list .saved-row .row-delete,
+#side .list .row-confirm button { flex: none; width: auto; text-align: center; border-color: var(--border); }
+#side .list .saved-row .row-delete { background: none; border-color: transparent; }
+#side .list .saved-row .row-delete:hover { border-color: var(--border); }
+.list .row-confirm {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.list .row-confirm span { flex: 1 1 12em; overflow-wrap: anywhere; }
+#side .list .row-confirm button { background: var(--surface); }
+.list .row-confirm[hidden] { display: none; }
+.list .saved-row .error { flex: 1 1 100%; margin: 0; }
+
+/* Marks a saved analysis or batch that came with the workspace. */
+.tag {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+
+#workspace { margin-top: 28px; padding-top: 4px; border-top: 1px solid var(--border); }
+#account-email { overflow-wrap: anywhere; }
+#workspace-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.warning { background: var(--warn-bg); color: var(--warn-text); border-radius: 6px; padding: 8px 10px; }
+
+.status-done { color: inherit; }
 .status-failed { color: var(--danger); }
 .status-pending, .status-running { color: var(--ink-2); }
 

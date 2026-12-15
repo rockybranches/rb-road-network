@@ -54,6 +54,7 @@ export RB_API_URL=https://rb-road-network.<your-subdomain>.workers.dev
 rb-road-network status
 rb-road-network run --lat 33.732 --lon -84.4166 --name Atlanta
 rb-road-network batch --csv batch_inputs.csv
+rb-road-network workspace
 ```
 
 `run` prints the county table and saves three files, named after `--name`
@@ -88,7 +89,47 @@ An interrupted batch continues with
 sites again.
 
 Every run is stored by the Worker, and each command prints a link that opens
-it on the map page.
+it on the map page. To see what is stored, and to remove what you no longer
+need:
+
+```bash
+rb-road-network list                      # saved analyses, newest first, with their ids
+rb-road-network delete <analysis id>...   # shows them and asks first; -y/--yes skips the question
+```
+
+`delete` removes analyses from your own workspace only, for good. If one of
+the ids is not there, it stops before deleting anything. The sites of a batch
+are not listed and not deleted one by one: delete the batch, on the map page.
+There, each analysis in the Saved list has a Delete button that asks in the
+same way.
+
+### Workspaces
+
+What the Worker stores is private to a **workspace**; nobody else sees your
+analyses and batches, and you do not see theirs. There is no sign-in: a
+workspace is opened by its key.
+
+- The first command that stores or reads anything has the Worker start a
+  workspace and saves its key in `~/.config/rb-road-network/workspaces.json`
+  (or under `RB_CONFIG_DIR`), one key per Worker address. A new workspace
+  starts with a copy of the sample analyses.
+- `rb-road-network workspace` shows which workspace is in use;
+  `--show-key` prints its key and `--new` starts a fresh workspace.
+- Saving needs a Rocky Branches account. Older guest keys still read their
+  workspace but cannot save, and the client can no longer make a new one.
+- If you are signed in on the map page with your Rocky Branches account,
+  your workspace belongs to the account. To use it here, press "Copy a new
+  command-line key" under "Your workspace" and pass the key with
+  `--workspace-key` or `RB_WORKSPACE_KEY`. Each new key replaces the last,
+  and a key works only while your account has rb-road-network.
+- The map page keeps its own workspace in the browser. To use that one
+  here, copy its key from the page ("Your workspace") and pass it with
+  `--workspace-key` or `RB_WORKSPACE_KEY`. To see the client's runs on the
+  map page instead, enter the client's key on the page under "Use another
+  key". The links the commands print open in a browser that uses the same
+  workspace.
+- Keep the key private, and keep a copy: whoever has it has the workspace,
+  and a lost key cannot be recovered.
 
 ### If the Worker is behind Cloudflare Access
 

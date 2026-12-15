@@ -39,7 +39,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from common import CONUS_STATES
+from common import CONUS_STATES, is_missing, read_attribute_rows
 from load_population import match_row, parse_population
 
 YEARS = (2010, 2015, 2020, 2025, 2030)
@@ -96,26 +96,22 @@ def read_census(path_2010s, path_2020s):
 
 
 def read_counties_and_legacy(shp_path):
-    import pandas as pd
-    import pyogrio
-
-    df = pyogrio.read_dataframe(shp_path, read_geometry=False)
     counties, legacy = [], {}
-    for r in df.itertuples(index=False):
-        if r.STATEFP not in CONUS_STATES:
+    for r in read_attribute_rows(shp_path):
+        if r["STATEFP"] not in CONUS_STATES:
             continue
-        geoid = int(r.GEOID)
+        geoid = int(r["GEOID"])
         counties.append(
             {
                 "geoid": geoid,
-                "countyns": int(r.COUNTYNS),
-                "name": r.NAME,
-                "namelsad": r.NAMELSAD,
-                "stusps": CONUS_STATES[r.STATEFP],
+                "countyns": int(r["COUNTYNS"]),
+                "name": r["NAME"],
+                "namelsad": r["NAMELSAD"],
+                "stusps": CONUS_STATES[r["STATEFP"]],
             }
         )
-        pops = {y: getattr(r, f"POP{y % 100}") for y in YEARS}
-        if not any(pd.isna(v) for v in pops.values()):
+        pops = {y: r[f"POP{y % 100}"] for y in YEARS}
+        if not any(is_missing(v) for v in pops.values()):
             legacy[geoid] = {y: round(v) for y, v in pops.items()}
     return counties, legacy
 
