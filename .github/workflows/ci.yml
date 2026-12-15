@@ -12,6 +12,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  shared:
+    name: Shared devkit files unchanged
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Files synced from rocapp/devkit match .devkit/lock.json
+        run: python3 .devkit/check.py
+
   worker:
     name: Worker and ingest tests
     runs-on: ubuntu-latest
