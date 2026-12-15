@@ -21,7 +21,7 @@
 # Taken from rockybranches/rb-platform and rb-road-network scripts/rb.sh, which
 # carried identical copies of this part.
 
-export DEVKIT_SHELL_LIB_VERSION="0.1.1"
+export DEVKIT_SHELL_LIB_VERSION="0.4.0"
 TOOL="${TOOL:-$(basename "${BASH_SOURCE[1]:-$0}")}"
 ASSUME_YES="${ASSUME_YES:-}"
 if [[ -z "${COMMANDS+x}" ]]; then COMMANDS=(); fi

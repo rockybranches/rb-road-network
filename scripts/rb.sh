@@ -18,8 +18,9 @@ ASSUME_YES="${RB_YES:-}"
 # step, ok, warn, die, run, confirm, parse_yes, banner, print_commands and the
 # colours come from rocapp/devkit's shell library, vendored unchanged at
 # scripts/devkit-shell.sh. The nix-built `rb` has it prepended (flake.nix);
-# from a checkout it is sourced here. Update it with:
-#   cp "$(dk shell path)" scripts/devkit-shell.sh
+# from a checkout it is sourced here. It is kept in step with devkit by
+# `dk sync` (recorded in .devkit/lock.json; CI runs .devkit/check.py), so
+# change it in devkit, then run `dk sync` here.
 TOOL="rb"
 ARGS_WIDTH=24
 if ! declare -F confirm >/dev/null; then
