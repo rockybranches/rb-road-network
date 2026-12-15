@@ -84,7 +84,7 @@
           runtimeEnv = uvEnv // {
             NPM_CONFIG_PREFIX = npmPrefix;
           };
-          text = builtins.readFile ./scripts/rb.sh;
+          text = builtins.readFile ./scripts/devkit-shell.sh + builtins.readFile ./scripts/rb.sh;
         };
 
         rb-road-network = pkgs.python3Packages.callPackage ./default.nix { };
