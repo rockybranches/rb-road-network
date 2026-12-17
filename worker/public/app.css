@@ -136,12 +136,14 @@ details summary { cursor: pointer; color: var(--ink-2); margin-bottom: 8px; }
 
 #side button, .button {
   display: inline-block;
-  padding: 7px 12px;
+  min-height: 44px;
+  padding: 10px 14px;
   border: 1px solid var(--axis);
   border-radius: 6px;
-  background: var(--surface-2);
+  background: var(--surface);
   color: var(--ink);
   font: inherit;
+  font-weight: 600;
   text-decoration: none;
   cursor: pointer;
 }
