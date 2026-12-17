@@ -21,7 +21,7 @@
 # Taken from rockybranches/rb-platform and rb-road-network scripts/rb.sh, which
 # carried identical copies of this part.
 
-export DEVKIT_SHELL_LIB_VERSION="0.4.0"
+export DEVKIT_SHELL_LIB_VERSION="0.4.1"
 TOOL="${TOOL:-$(basename "${BASH_SOURCE[1]:-$0}")}"
 ASSUME_YES="${ASSUME_YES:-}"
 if [[ -z "${COMMANDS+x}" ]]; then COMMANDS=(); fi
@@ -35,7 +35,9 @@ if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
 else
 	BOLD="" DIM="" RESET="" ORANGE="" GREEN="" RED="" YELLOW="" BLUE=""
 fi
-export BOLD DIM RESET ORANGE GREEN RED YELLOW BLUE
+# Not exported: commands the script runs would read them. gum takes each style
+# flag from a bare variable of the same name, so an exported BOLD=$'\e[1m'
+# makes `gum style` fail ("--bold: bool value must be true, 1, yes, ...").
 
 have_gum() { command -v gum >/dev/null 2>&1; }
 interactive() { [[ -t 0 && -t 1 ]]; }

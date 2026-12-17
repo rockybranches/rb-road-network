@@ -1,10 +1,10 @@
 {
-  "devkit": "0.4.0",
+  "devkit": "0.8.1",
   "bundles": [
     "shell-lib"
   ],
   "files": {
-    "scripts/devkit-shell.sh": "7840fd3be8e03e00c84b8af1c51f6a492a1fa38368e8f728d1d10d8fcd216da2"
+    "scripts/devkit-shell.sh": "f18b6b01025ab73c62b2da8858d08f303f1c60e4917833b3a5bdc3130124746a"
   },
   "checker": "8da5b717d091b5466d4a7a47f72fbe44a37cd8320be07ae9cf6283fd389801f0"
 }
