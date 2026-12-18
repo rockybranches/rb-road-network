@@ -154,6 +154,8 @@ details summary { cursor: pointer; color: var(--ink-2); margin-bottom: 8px; }
 #side button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 #side button.danger { color: var(--danger); }
 #side button.link { border: 0; background: none; padding: 0; color: var(--accent); }
+/* Text links in the side panel take the brand colour, not the browser's blue. */
+#side a:not(.button) { color: var(--accent); text-underline-offset: 2px; }
 
 input:focus-visible, button:focus-visible, .button:focus-visible {
   outline: 2px solid var(--accent);
