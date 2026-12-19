@@ -149,6 +149,8 @@ class FakePlatform:
         self.access = {}  # user id -> access, if not "active"
         self.down = False
         self.calls = []
+        self.files = []  # stored files, as add_file makes them
+        self.full = False  # saving answers "storage full"
 
     def _access(self, uid):
         return self.access.get(uid, "active")
@@ -167,6 +169,72 @@ class FakePlatform:
         if self.down:
             raise RuntimeError("platform unreachable")
         return json.dumps({"access": self._access(uid)})
+
+    # -- the customer's stored datasets (rb-platform's service-datasets.ts) --
+
+    def add_file(self, uid, name, filename, text):
+        """A file in a user's platform storage; returns its source entry."""
+        n = len(self.files) + 1
+        entry = {
+            "datasetId": f"d{n}",
+            "fileId": f"f{n}",
+            "name": name,
+            "filename": filename,
+            "sizeBytes": len(text.encode()),
+            "status": "ready",
+            "createdAt": n,
+            "owner": uid,
+            "text": text,
+        }
+        self.files.append(entry)
+        return {k: v for k, v in entry.items() if k not in ("owner", "text")}
+
+    def _customer(self, subject):
+        if self.down:
+            raise RuntimeError("platform unreachable")
+        who = json.loads(subject)
+        if "session" in who:
+            user = self.users.get(who["session"])
+            if user is None:
+                return None, {"error": "Sign in first.", "status": 401}
+            uid = user["id"]
+        else:
+            uid = who["user"]
+        if self._access(uid) != "active":
+            return None, {"error": "No access.", "status": 403}
+        return uid, None
+
+    @staticmethod
+    def _public(entry):
+        return {k: v for k, v in entry.items() if k not in ("owner", "text")}
+
+    async def datasets(self, subject, service):
+        self.calls.append(("datasets", subject, service))
+        uid, fail = self._customer(subject)
+        if fail:
+            return json.dumps(fail)
+        mine = [self._public(f) for f in reversed(self.files) if f["owner"] == uid]
+        return json.dumps({"sources": mine, "truncated": False})
+
+    async def readDataset(self, subject, service, dataset_id, file_id=None):
+        self.calls.append(("readDataset", subject, service, dataset_id, file_id))
+        uid, fail = self._customer(subject)
+        if fail:
+            return json.dumps(fail)
+        for f in self.files:
+            if f["owner"] == uid and f["datasetId"] == dataset_id and file_id in (None, f["fileId"]):
+                return json.dumps({"source": self._public(f), "text": f["text"]})
+        return json.dumps({"error": "We couldn't find that dataset.", "status": 404})
+
+    async def saveDataset(self, subject, service, name, filename, text):
+        self.calls.append(("saveDataset", subject, service, name, filename))
+        uid, fail = self._customer(subject)
+        if fail:
+            return json.dumps(fail)
+        if self.full:
+            return json.dumps({"error": "Your storage is full.", "status": 413})
+        saved = self.add_file(uid, name, filename, text)
+        return json.dumps({"dataset": {"id": saved["datasetId"]}, "source": saved})
 
 
 def make_env():
@@ -232,7 +300,9 @@ class Client:
             return json.dumps(body)
 
         sent = {k.lower(): v for k, v in (headers or {}).items()}
-        stored = path.startswith(("/api/analyses", "/api/batches", "/api/workspace/key"))
+        stored = path.startswith(
+            ("/api/analyses", "/api/batches", "/api/workspace/key", "/api/platform")
+        )
         if self.page and stored and self.cookie is None and "authorization" not in sent:
             self.call("GET", "/api/workspace")
         if "cookie" not in sent:

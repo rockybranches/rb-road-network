@@ -58,6 +58,7 @@ class FakeWorker:
         self.read_only = set()  # workspaces that can be read but not changed
         self.fail_deletes = set()  # analysis ids whose delete fails
         self.gone_before_delete = set()  # ids deleted elsewhere after the lookup
+        self.storage = {}  # dataset id -> a CSV in the platform storage
 
     def own(self, aid):
         return aid in self.analyses and self.analyses[aid]["workspace"] == self.caller
@@ -179,7 +180,19 @@ class FakeWorker:
                 return 200, {"id": aid, "detail": {"status": "done", "points": 6211}}
             case ("GET", ["api", "analyses", aid, "detail.geojson"]) if self.own(aid):
                 return 200, '{"type": "FeatureCollection", "features": ["detail"]}'
+            case ("GET", ["api", "platform", "datasets"]):
+                return 200, {"sources": list(self.storage.values()), "truncated": False}
+            case ("POST", ["api", "platform", "datasets"]):
+                return 201, {"saved": self.store(body["name"], body["csv"])}
             case ("POST", ["api", "batches"]):
+                saved = source = None
+                if body.get("dataset_id"):
+                    source = self.storage.get(body["dataset_id"])
+                    if source is None:
+                        return 404, {"error": "We couldn't find that dataset."}
+                    body = {**body, "csv": source["text"], "label": body.get("label") or source["name"]}
+                elif body.get("save_to_platform"):
+                    saved = self.store(body["dataset_name"], body["csv"])
                 lines = [ln for ln in body["csv"].splitlines()[1:] if ln.strip()]
                 bid = f"b{len(self.batches) + 1}"
                 ids = []
@@ -193,12 +206,26 @@ class FakeWorker:
                     }
                     ids.append(aid)
                 self.batches[bid] = {"label": body["label"], "ids": ids, "workspace": self.caller}
-                return 201, self.batch(bid)
+                made = self.batch(bid)
+                if source:
+                    made["source"] = source
+                if saved:
+                    made["saved"] = saved
+                return 201, made
             case ("GET", ["api", "batches", bid]) if self.own_batch(bid):
                 return 200, self.batch(bid)
             case ("GET", ["api", "batches", bid, "summary.csv"]) if self.own_batch(bid):
                 return 200, "site,lat,lon\n"
         return 404, {"error": "not found"}
+
+    def store(self, name, text):
+        n = len(self.storage) + 1
+        entry = {
+            "datasetId": f"d{n}", "fileId": f"f{n}", "name": name,
+            "filename": f"{name}.csv", "status": "processing", "text": text,
+        }  # fmt: skip
+        self.storage[entry["datasetId"]] = entry
+        return entry
 
     def batch(self, bid):
         b = self.batches[bid]
@@ -363,6 +390,44 @@ def test_batch_needs_exactly_one_of_csv_and_resume(worker, tmp_path):
     sites = tmp_path / "sites.csv"
     sites.write_text("site,lat,lon\n")
     assert invoke(worker, "batch", "--csv", str(sites), "--resume", "b1").exit_code == 2
+    assert invoke(worker, "batch", "--csv", str(sites), "--dataset", "d1").exit_code == 2
+    assert invoke(worker, "batch", "--resume", "b1", "--file", "f1").exit_code == 2
+    assert invoke(worker, "batch", "--dataset", "d1", "--save-to-platform", "x").exit_code == 2
+
+
+def test_batch_from_a_csv_in_platform_storage(worker, tmp_path):
+    worker.store("Georgia sites", "site,lat,lon\nSavannah,32.07,-81.10\n")
+    result = invoke(worker, "batch", "--dataset", "d1", "-o", str(tmp_path / "out"))
+    assert result.exit_code == 0, result.output
+    assert "Sites from your storage: Georgia sites (Georgia sites.csv)" in result.output
+    assert "Batch b1 (Georgia sites): 1 site(s)" in result.output
+    [created] = sent(worker, "POST", "/api/batches")
+    assert created["dataset_id"] == "d1" and "csv" not in created and "label" not in created
+    assert (tmp_path / "out" / "Savannah.tex").exists()
+
+
+def test_batch_saves_its_csv_to_platform_storage(worker, tmp_path):
+    sites = tmp_path / "georgia.csv"
+    sites.write_text("site,lat,lon\nSavannah,32.07,-81.10\n")
+    result = invoke(worker, "batch", "--csv", str(sites), "--save-to-platform", "", "-o", str(tmp_path))
+    assert result.exit_code == 0, result.output
+    assert "Saved to your Rocky Branches storage as georgia" in result.output
+    [created] = sent(worker, "POST", "/api/batches")
+    assert created["save_to_platform"] is True and created["dataset_name"] == "georgia"
+
+
+def test_datasets_lists_and_saves(worker, tmp_path):
+    result = invoke(worker, "datasets")
+    assert result.exit_code == 0 and "No CSV files in your storage yet." in result.output
+    sites = tmp_path / "later.csv"
+    sites.write_text("site,lat,lon\nA,32,-81\n")
+    saved = invoke(worker, "datasets", "save", str(sites), "--name", "For later")
+    assert saved.exit_code == 0, saved.output
+    assert "Saved as For later: dataset d1, file f1" in saved.output
+    listed = invoke(worker, "datasets")
+    assert "d1  f1  For later  (For later.csv, processing)" in listed.output
+    [body] = sent(worker, "POST", "/api/platform/datasets")
+    assert body == {"name": "For later", "csv": "site,lat,lon\nA,32,-81\n"}
 
 
 def test_unknown_batch(worker):

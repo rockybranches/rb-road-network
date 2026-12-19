@@ -94,9 +94,44 @@
     <section id="tab-batches" role="tabpanel" hidden>
       <div id="batch-index">
         <form id="batch-form">
-          <label>Sites CSV <span class="muted">(columns: site, lat, lon)</span>
-            <input name="file" type="file" accept=".csv,text/csv" required>
-          </label>
+          <fieldset id="batch-source">
+            <legend>Sites <span class="muted">(columns: site, lat, lon)</span></legend>
+            <div class="choices" role="radiogroup" aria-label="Where the sites come from">
+              <label><input type="radio" name="source" value="file" checked> Upload a CSV</label>
+              <label><input type="radio" name="source" value="storage"> From my storage</label>
+              <label><input type="radio" name="source" value="new"> Write a new CSV</label>
+            </div>
+            <div data-source="file">
+              <label>CSV file
+                <input name="file" type="file" accept=".csv,text/csv">
+              </label>
+              <label class="check"><input type="checkbox" name="save_upload" data-needs-account>
+                Also save it to my Rocky Branches storage</label>
+            </div>
+            <div data-source="storage" hidden>
+              <label>CSV in my Rocky Branches storage
+                <select name="stored"></select>
+              </label>
+              <p class="hint"><span id="storage-status"></span>
+                <a id="storage-link" href="https://app.rockybranches.com/datasets" target="_blank" rel="noopener">Open my datasets</a>
+                · <button id="storage-refresh" type="button" class="link">Refresh the list</button></p>
+            </div>
+            <div data-source="new" hidden>
+              <label>Sites, one per line
+                <textarea name="csv_text" rows="7" spellcheck="false" autocomplete="off">site,lat,lon
+</textarea>
+              </label>
+              <label>Name in my storage <span class="muted">(optional)</span>
+                <input name="dataset_name" maxlength="120" autocomplete="off" placeholder="For example: Georgia sites">
+              </label>
+              <label class="check"><input type="checkbox" name="save_new" checked data-needs-account>
+                Save it to my Rocky Branches storage</label>
+              <button id="storage-save-only" type="button" data-needs-account>Save the CSV without running it</button>
+              <p id="storage-saved" class="hint" role="status" hidden></p>
+            </div>
+            <p id="storage-sign-in" class="hint" hidden>Sign in with your Rocky Branches account
+              to use the CSVs in your storage, or to save one there.</p>
+          </fieldset>
           <label>Batch name <span class="muted">(optional)</span>
             <input name="label" maxlength="120" autocomplete="off">
           </label>
@@ -119,6 +154,7 @@
         <button id="batch-back" type="button" class="link">← All batches</button>
         <h2 id="batch-title"></h2>
         <p id="batch-progress" class="muted"></p>
+        <p id="batch-saved" class="hint" role="status" hidden></p>
         <div class="actions">
           <button id="batch-run" type="button" class="primary"></button>
           <a id="batch-csv" class="button" download>Summary CSV</a>

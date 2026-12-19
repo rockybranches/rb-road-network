@@ -343,6 +343,16 @@ def run(client, lat, lon, radius, tons_per_person, min_km2, name, detail, output
     "--csv", "csv_file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Sites CSV with a header row: site, lat, lon.",
 )  # fmt: skip
+@click.option(
+    "--dataset", "dataset_id",
+    help="Take the sites from a CSV in your Rocky Branches storage, by its "
+    "dataset id (see `datasets`).",
+)  # fmt: skip
+@click.option("--file", "file_id", help="With --dataset, which file, for a dataset with several.")
+@click.option(
+    "--save-to-platform", "save_name", default=None, metavar="NAME",
+    help="With --csv, also save the CSV to your Rocky Branches storage under NAME.",
+)  # fmt: skip
 @click.option("--resume", "batch_id", help="Continue an existing batch by its id.")
 @click.option("--name", default="", help="Name for the batch.")
 @click.option(
@@ -371,28 +381,46 @@ def run(client, lat, lon, radius, tons_per_person, min_km2, name, detail, output
     help=f"Also save each site's fully detailed result (<site>{DETAIL_SUFFIX}).",
 )  # fmt: skip
 @click.pass_obj
-def batch(client, csv_file, batch_id, name, radius, tons_per_person, min_km2,
-          output_dir, retry_failed, detail):  # fmt: skip
+def batch(client, csv_file, dataset_id, file_id, save_name, batch_id, name, radius,
+          tons_per_person, min_km2, output_dir, retry_failed, detail):  # fmt: skip
     """Analyse every site in a CSV.
 
-    Finished sites are stored by the Worker as they complete, so an
-    interrupted batch can be continued with --resume.
+    The CSV is a file here (--csv) or one in your Rocky Branches storage
+    (--dataset). Finished sites are stored by the Worker as they complete,
+    so an interrupted batch can be continued with --resume.
     """
-    if (csv_file is None) == (batch_id is None):
-        raise click.UsageError("give either --csv or --resume")
+    if sum(x is not None for x in (csv_file, dataset_id, batch_id)) != 1:
+        raise click.UsageError("give one of --csv, --dataset or --resume")
+    if file_id is not None and dataset_id is None:
+        raise click.UsageError("--file goes with --dataset")
+    if save_name is not None and csv_file is None:
+        raise click.UsageError("--save-to-platform goes with --csv")
+    settings = {"radius_m": radius, "tons_per_person": tons_per_person, "min_km2": min_km2}
     try:
         if csv_file is not None:
-            created = client.create_batch(
-                {
-                    "label": name or csv_file.stem,
-                    "csv": csv_file.read_text(encoding="utf-8-sig"),
-                    "radius_m": radius,
-                    "tons_per_person": tons_per_person,
-                    "min_km2": min_km2,
-                }
-            )
+            payload = {
+                "label": name or csv_file.stem,
+                "csv": csv_file.read_text(encoding="utf-8-sig"),
+                **settings,
+            }
+            if save_name is not None:
+                payload["save_to_platform"] = True
+                payload["dataset_name"] = save_name or csv_file.stem
+            created = client.create_batch(payload)
+        elif dataset_id is not None:
+            payload = {"dataset_id": dataset_id, **settings}
+            if file_id:
+                payload["file_id"] = file_id
+            if name:
+                payload["label"] = name
+            created = client.create_batch(payload)
         else:
             created = client.batch(batch_id)
+        if created.get("source"):
+            src = created["source"]
+            click.echo(f"Sites from your storage: {src['name']} ({src['filename']})")
+        if created.get("saved"):
+            click.echo(f"Saved to your Rocky Branches storage as {created['saved']['name']}")
         batch_id = created["id"]
         sites = created["analyses"]
         click.echo(f"Batch {batch_id} ({created['label']}): {len(sites)} site(s)")
@@ -492,6 +520,47 @@ def _saved_line(record):
     elif record.get("status") and record["status"] != "done":
         parts.append(record["status"])
     return "  ".join(part for part in parts if part)
+
+
+@cli.group(invoke_without_command=True)
+@click.pass_context
+def datasets(ctx):
+    """CSVs in your Rocky Branches storage, for batches.
+
+    With no subcommand, lists them: the dataset id to give `batch --dataset`,
+    and the file id for a dataset with several CSVs. Needs a workspace that
+    belongs to your Rocky Branches account (a command-line key made under
+    Your workspace on the map page).
+    """
+    if ctx.invoked_subcommand is not None:
+        return
+    client = ctx.obj
+    try:
+        listed = client.platform_datasets()
+    except ApiError as exc:
+        raise click.ClickException(str(exc)) from None
+    sources = listed["sources"]
+    if not sources:
+        click.echo("No CSV files in your storage yet.")
+    for s in sources:
+        click.echo(f"{s['datasetId']}  {s['fileId']}  {s['name']}  ({s['filename']}, {s['status']})")
+    if listed.get("truncated"):
+        click.echo("(the newest shown)")
+
+
+@datasets.command("save")
+@click.argument("csv_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--name", default="", help="Its name in your storage. [default: the file's name]")
+@click.pass_obj
+def datasets_save(client, csv_file, name):
+    """Save a sites CSV to your Rocky Branches storage, without running it."""
+    try:
+        saved = client.save_platform_dataset(
+            name or csv_file.stem, csv_file.read_text(encoding="utf-8-sig")
+        )["saved"]
+    except ApiError as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(f"Saved as {saved['name']}: dataset {saved['datasetId']}, file {saved['fileId']}")
 
 
 @cli.command("list")

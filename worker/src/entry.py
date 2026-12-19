@@ -28,12 +28,19 @@ Routes
   GET    /api/analyses/{id}/detail.geojson  the detailed result, once built
   POST   /api/analyses/{id}/run           run a pending or failed batch row
   DELETE /api/analyses/{id}
-  POST   /api/batches                     create a batch from a sites CSV
+  POST   /api/batches                     create a batch from a sites CSV, given
+                                          as text (`csv`) or as a CSV in the
+                                          customer's platform storage
+                                          (`dataset_id`, optional `file_id`);
+                                          `save_to_platform` also saves the
+                                          given text there (`dataset_name`)
   GET    /api/batches                     batches with progress counts
   GET    /api/batches/{id}                a batch and its rows
   GET    /api/batches/{id}/summary.csv    one line per site
   POST   /api/batches/{id}/detail         detailed results for every finished row
   DELETE /api/batches/{id}                the batch and all its rows
+  GET    /api/platform/datasets           CSVs in the customer's platform storage
+  POST   /api/platform/datasets           save a sites CSV (`csv`, `name`) there
 
 Analysis parameters (query string for GET, JSON body for POST)
   lat, lon           start point in decimal degrees (required)
@@ -46,6 +53,15 @@ Analysis parameters (query string for GET, JSON body for POST)
 A batch is created with every row 'pending'; the client then calls
 /api/analyses/{id}/run for each row. Each run is an ordinary short request,
 so a batch of any size stays within Worker limits and can be resumed.
+
+Platform storage
+  A customer's Datasets on the Rocky Branches platform can feed batches: the
+  Worker lists their CSV files, reads one for a batch, and saves a sites CSV
+  made here as a new dataset of theirs (see rbnet/storage.py). The platform
+  reads and writes; it is asked over the PLATFORM binding, for the owner of
+  the caller's workspace: by their session when they are signed in as that
+  owner, by their tenant id when a command-line key opened it. A visitor who
+  is not signed in has no storage to use and is asked to sign in (401).
 
 A detailed result (every reached 250 m cell, in the legacy GeoJSON layout;
 see rbnet/detail.py) runs in the background: the POST queues the analysis
@@ -129,6 +145,7 @@ from workers import Response, WorkerEntrypoint
 
 from rbnet import area as ar
 from rbnet import detail as dt
+from rbnet import storage as st
 from rbnet import tenant as tn
 from rbnet import workspace as ws
 from rbnet.analysis import CELL_KM2, AnalysisError, analyze, plan_window
@@ -329,8 +346,13 @@ class Reply:
 
 # Routes that store, change or delete; a read-only workspace refuses them.
 def _writes(method, parts):
-    return method in ("POST", "DELETE") and parts[:1] in (["analyses"], ["batches"])
+    return method in ("POST", "DELETE") and parts[:1] in (["analyses"], ["batches"], ["platform"])
 
+
+SIGN_IN_FOR_STORAGE = (
+    "Sign in with your Rocky Branches account to use the CSVs in your "
+    "platform storage, or to save one there."
+)
 
 SIGN_IN_TO_SAVE = (
     "Sign in with your Rocky Branches account to save your work. Until then "
@@ -490,6 +512,7 @@ class Default(WorkerEntrypoint):
             ["workspace"],
             ["analyses"],
             ["batches"],
+            ["platform"],
         ):
             raise NotFound
         #
@@ -593,6 +616,17 @@ class Default(WorkerEntrypoint):
                 )
                 await self.delete_details(batch["analyses"])
                 return _json({"deleted": batch["id"]})
+            case ("GET", ["platform", "datasets"]):
+                return _json(await self.storage_list(session))
+            case ("POST", ["platform", "datasets"]):
+                data = await self.body(request)
+                text = data.get("csv")
+                if not isinstance(text, str):
+                    raise AnalysisError("missing required field: csv")
+                defaults = parse_params({**data, "lat": 0, "lon": 0, "label": ""})
+                parse_sites_csv(text, defaults)  # only a usable sites CSV is saved
+                name = str(data.get("name") or "").strip() or f"Sites {_now()[:10]}"
+                return _json({"saved": await self.storage_save(session, name, text)}, 201)
         raise NotFound
 
     # -- workspaces --------------------------------------------------------
@@ -987,6 +1021,63 @@ class Default(WorkerEntrypoint):
         stmt = self.env.DB.prepare(sql)
         await (stmt.bind(*args) if args else stmt).run()
 
+    # -- the customer's platform storage ---------------------------------
+
+    def storage_subject(self, session):
+        """Whose storage this request may use: the owner of its workspace.
+
+        Signed in as that owner, the platform is shown their session; a
+        tenant workspace opened by a command-line key is named by its tenant
+        id, as the access checks do (`key_holder_may`). Anyone else, which is
+        a visitor who is not signed in, has none and is asked to sign in.
+        """
+        workspace = session.workspace or {}
+        tenant_id = workspace.get("tenant_id")
+        who = session.who
+        token = tn.session_token(session.header("cookie"))
+        if tenant_id:
+            if who is not None and who["id"] == tenant_id and token is not None:
+                return st.subject_for_session(token)
+            return st.subject_for_user(tenant_id)
+        if who is not None and token is not None and not session.read_only:
+            # The sample's editor, signed in: their own storage.
+            return st.subject_for_session(token)
+        raise Refused(SIGN_IN_FOR_STORAGE, 401)
+
+    async def storage_call(self, session, method, read, *args):
+        """Ask the platform's storage, as `storage_subject` says, and read
+        its answer. What the customer can fix is passed on with its status;
+        anything else is refused with 503 rather than guessed at."""
+        subject = self.storage_subject(session)
+        platform = self.platform()
+        try:
+            if platform is None:
+                raise RuntimeError("no PLATFORM binding")
+            return read(await getattr(platform, method)(subject, tn.SERVICE_ID, *args))
+        except st.StorageRefused as exc:
+            raise Refused(str(exc), exc.status) from None
+        except Exception:
+            traceback.print_exc()
+            raise Refused(
+                "We couldn't reach your Rocky Branches storage just now. "
+                "Please try again in a moment.",
+                503,
+            ) from None
+
+    async def storage_list(self, session):
+        listed = await self.storage_call(session, "datasets", st.read_list)
+        return {**listed, "datasets_url": self.links()["platform_url"] + "/datasets"}
+
+    async def storage_read(self, session, dataset_id, file_id):
+        return await self.storage_call(session, "readDataset", st.read_file, dataset_id, file_id)
+
+    async def storage_save(self, session, name, text):
+        if len(text.encode("utf-8")) > st.MAX_SAVE_BYTES:
+            raise AnalysisError("that CSV is too large to save to your storage (5 MB at most)")
+        return await self.storage_call(
+            session, "saveDataset", st.read_saved, name[:120], st.filename_for(name), text
+        )
+
     async def body(self, request):
         text = await request.text()
         if len(text) > MAX_BODY_BYTES:
@@ -1100,14 +1191,39 @@ class Default(WorkerEntrypoint):
         return await self.record(aid, w)
 
     async def create_batch(self, data, session):
+        """A new batch, every row pending. The sites come from `csv` (text)
+        or from a CSV in the customer's platform storage (`dataset_id`, and
+        `file_id` for a dataset with several). With `save_to_platform`, text
+        given as `csv` is also saved there, as `dataset_name`, once it has
+        been checked; the batch is made only if that worked."""
         w = session.workspace["id"]
         defaults = parse_params({**data, "lat": 0, "lon": 0, "label": ""})
-        csv_text = data.get("csv")
-        if not isinstance(csv_text, str):
-            raise AnalysisError("missing required field: csv")
+        try:
+            ref = st.dataset_ref(data)
+        except ValueError as exc:
+            raise AnalysisError(str(exc)) from None
+        source = saved = None
+        if ref is not None:
+            if data.get("csv") is not None:
+                raise AnalysisError("give the sites as csv or as dataset_id, not both")
+            found = await self.storage_read(session, *ref)
+            csv_text, source = found["text"], found["source"]
+        else:
+            csv_text = data.get("csv")
+            if not isinstance(csv_text, str):
+                raise AnalysisError(
+                    "missing required field: csv (or dataset_id, for a CSV in your "
+                    "Rocky Branches storage)"
+                )
         sites = parse_sites_csv(csv_text, defaults)
         created = _now()
-        label = str(data.get("label") or "").strip() or f"Batch {created[:10]}"
+        label = str(data.get("label") or "").strip()
+        if ref is None and data.get("save_to_platform") in (True, 1, "true", "1", "yes"):
+            name = str(data.get("dataset_name") or "").strip() or label or f"Sites {created[:10]}"
+            saved = await self.storage_save(session, name, csv_text)
+        if not label and source is not None:
+            label = source["name"]
+        label = label or f"Batch {created[:10]}"
         batch_id = _new_id()
         await self.mark_changed(session)
         rows = [
@@ -1131,7 +1247,12 @@ class Default(WorkerEntrypoint):
             created,
         )
         await self.execute(INSERT_SQL, json.dumps(rows))
-        return await self.batch(batch_id, w)
+        made = await self.batch(batch_id, w)
+        if source is not None:
+            made["source"] = source
+        if saved is not None:
+            made["saved"] = saved
+        return made
 
     async def list_batches(self, w):
         return await self.rows(
