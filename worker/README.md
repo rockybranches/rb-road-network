@@ -99,6 +99,50 @@ staff in its Admin area.
   elsewhere) nobody is a tenant, so nothing can be saved unless
   `GUEST_WORKSPACES` is `"true"`.
 
+## Batch inputs from platform storage
+
+A tenant's CSVs in their Rocky Branches platform storage (Datasets on
+app.rockybranches.com) can feed batches, and a sites CSV made here can be
+saved there. The platform reads and writes its own storage; this Worker asks
+it over the same `PLATFORM` binding, with the `datasets`, `readDataset` and
+`saveDataset` methods of `ServiceAccess` (rb-platform's README, "Access
+policy for services' own Workers"; `src/rbnet/storage.py` here).
+
+- **Whose storage.** Always the owner of the caller's workspace. Signed in
+  as that owner, the platform is shown their `rb_session` and checks it; a
+  tenant workspace opened by a command-line key is named by its tenant id,
+  as the access checks do. The platform checks the customer's access to
+  `rb-road-network` again and scopes every query to their own user id, so
+  nobody reaches another customer's files. A visitor who is not signed in,
+  or a guest workspace, has no storage: 401 with a request to sign in.
+- **Which files.** Whole, uploaded `.csv` files of the customer's datasets
+  (the formats listed for `rb-road-network` in the platform's
+  `services.ts`), newest first, up to 5 MB each.
+- **Routes.** `GET /api/platform/datasets` lists them. `POST /api/batches`
+  takes `dataset_id` (and `file_id`, for a dataset with several CSVs) in
+  place of `csv`; the batch is named after the dataset unless given a
+  `label`. With `csv` and `save_to_platform: true` the CSV is checked, saved
+  as `dataset_name`, and only then made into a batch. `POST
+  /api/platform/datasets` saves a checked sites CSV (`csv`, `name`) without
+  running it. A saved CSV is a new dataset of the customer's, described as
+  "Made in rb-road-network.", counted against their storage and processed
+  like any upload.
+- **Failures.** What the customer can fix (no access, not found, storage
+  full) comes back with the platform's status and message. If the platform
+  can't be asked, the answer is 503 and nothing is guessed at or saved.
+- **Map page.** The Batches tab asks where the sites come from: a CSV
+  file (which can also be saved to storage), a CSV from storage, or a new
+  CSV written in the page (saved to storage unless that box is cleared, or
+  saved without running it).
+- **Command line.** `rb-road-network datasets` lists them with their ids,
+  `datasets save FILE --name NAME` saves one, `batch --dataset ID [--file
+  ID]` runs one, and `batch --csv FILE --save-to-platform NAME` also saves
+  the file.
+
+The platform must be deployed with these methods before this Worker is
+deployed with the routes that call them. Nothing here changes the database,
+so no migration comes with it.
+
 ## Workspaces
 
 With `GUEST_WORKSPACES` set to `"true"`, every visitor who is not signed in,

@@ -88,6 +88,16 @@ An interrupted batch continues with
 `rb-road-network batch --resume <id>`; add `--retry-failed` to run the failed
 sites again.
 
+With a workspace that belongs to your Rocky Branches account, the CSV can
+also come from your storage on the platform, and a CSV can be saved there:
+
+```bash
+rb-road-network datasets                              # your CSVs: dataset id, file id, name
+rb-road-network batch --dataset <dataset id>          # --file <file id> for a dataset with several
+rb-road-network batch --csv sites.csv --save-to-platform "Georgia sites"
+rb-road-network datasets save sites.csv --name "Georgia sites"   # save without running
+```
+
 Every run is stored by the Worker, and each command prints a link that opens
 it on the map page. To see what is stored, and to remove what you no longer
 need:

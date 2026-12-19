@@ -404,5 +404,13 @@ class Client:
     def batch(self, batch_id):
         return self._json("GET", f"/api/batches/{quote(batch_id, safe='')}")
 
+    def platform_datasets(self):
+        """CSVs in the workspace owner's Rocky Branches platform storage."""
+        return self._json("GET", "/api/platform/datasets")
+
+    def save_platform_dataset(self, name, csv_text):
+        """Save a sites CSV to the workspace owner's platform storage."""
+        return self._json("POST", "/api/platform/datasets", {"name": name, "csv": csv_text})
+
     def batch_summary_csv(self, batch_id):
         return self._request("GET", f"/api/batches/{quote(batch_id, safe='')}/summary.csv")

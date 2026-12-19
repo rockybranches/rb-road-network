@@ -70,7 +70,9 @@ function ensureWorkspace() {
 }
 
 const needsWorkspace = (path) =>
-  path.startsWith("/api/analyses") || path.startsWith("/api/batches");
+  path.startsWith("/api/analyses") ||
+  path.startsWith("/api/batches") ||
+  path.startsWith("/api/platform");
 
 async function api(path, { method = "GET", body } = {}) {
   if (needsWorkspace(path)) await ensureWorkspace();
@@ -712,6 +714,14 @@ function drawBatchSites() {
 
 function showBatch(data) {
   batch = data;
+  // Where the sites came from, when that was the customer's storage.
+  const note = $("#batch-saved");
+  note.textContent = data.saved
+    ? savedNote(data.saved)
+    : data.source
+      ? `Sites from "${data.source.name}" in your Rocky Branches storage.`
+      : "";
+  note.hidden = !note.textContent;
   $("#batch-index").hidden = true;
   $("#batch-view").hidden = false;
   selectTabQuietly("batches");
@@ -793,23 +803,170 @@ $("#batch-delete").addEventListener("click", async () => {
   $("#batch-back").click();
 });
 
-$("#batch-form").addEventListener("submit", async (event) => {
+// ------------------------------------------------- where sites come from
+
+// A batch's sites come from a CSV file on this computer, a CSV in the
+// customer's Rocky Branches storage (their Datasets on the platform), or a
+// new CSV written here, which can be saved to that storage too. Storage
+// belongs to an account, so its choices work only in an account's workspace.
+const batchForm = $("#batch-form");
+let storageSources = null; // the last list read from storage, or null
+let storageLoading = null;
+
+const sourceChoice = () => batchForm.elements.source.value;
+const canUseStorage = () => tenantWorkspace && !readOnly;
+
+function showSourceChoice() {
+  const choice = sourceChoice();
+  for (const panel of batchForm.querySelectorAll("[data-source]")) {
+    panel.hidden = panel.dataset.source !== choice;
+  }
+  if (choice === "storage") loadStorage();
+}
+
+function updateStorageAvailability() {
+  const usable = canUseStorage();
+  for (const node of batchForm.querySelectorAll("[data-needs-account]")) node.disabled = !usable;
+  const storageRadio = batchForm.querySelector('input[name=source][value="storage"]');
+  storageRadio.disabled = !usable;
+  if (!usable && storageRadio.checked) {
+    batchForm.querySelector('input[name=source][value="file"]').checked = true;
+  }
+  $("#storage-sign-in").hidden = usable;
+  showSourceChoice();
+}
+
+for (const radio of batchForm.elements.source) radio.addEventListener("change", showSourceChoice);
+
+function sourceLabel(source) {
+  const named = source.name === source.filename.replace(/\.csv$/i, "") ? source.filename : `${source.name} · ${source.filename}`;
+  return `${named} (${new Date(source.createdAt).toLocaleDateString()})`;
+}
+
+async function loadStorage(force = false) {
+  if (!canUseStorage()) return;
+  if (storageLoading) return storageLoading;
+  if (storageSources && !force) return;
+  const select = batchForm.elements.stored;
+  const status = $("#storage-status");
+  status.textContent = "Reading your storage…";
+  storageLoading = (async () => {
+    try {
+      const listed = await api("/api/platform/datasets");
+      storageSources = listed.sources;
+      if (listed.datasets_url) $("#storage-link").href = listed.datasets_url;
+      const kept = select.value;
+      select.replaceChildren(
+        ...storageSources.map((s) =>
+          el("option", { value: `${s.datasetId}|${s.fileId}` }, sourceLabel(s)),
+        ),
+      );
+      if (kept && storageSources.some((s) => `${s.datasetId}|${s.fileId}` === kept)) select.value = kept;
+      select.disabled = storageSources.length === 0;
+      status.textContent = storageSources.length
+        ? `${storageSources.length} CSV file${storageSources.length === 1 ? "" : "s"} in your storage${listed.truncated ? " (the newest shown)" : ""}.`
+        : "No CSV files in your storage yet. Upload one on the platform, or write one here.";
+    } catch (error) {
+      storageSources = null;
+      select.replaceChildren();
+      select.disabled = true;
+      status.textContent = error.message;
+    } finally {
+      storageLoading = null;
+    }
+  })();
+  return storageLoading;
+}
+
+$("#storage-refresh").addEventListener("click", () => loadStorage(true));
+
+function newCsvText() {
+  const text = batchForm.elements.csv_text.value;
+  if (text.trim().split(/\r?\n/).filter((line) => line.trim()).length < 2) {
+    throw new Error("Add at least one site under the header line (site,lat,lon).");
+  }
+  return text.endsWith("\n") ? text : `${text}\n`;
+}
+
+// What to send for the sites, by the choice made above.
+async function sitesPayload() {
+  const choice = sourceChoice();
+  if (choice === "storage") {
+    const value = batchForm.elements.stored.value;
+    if (!value) throw new Error("Choose a CSV from your storage.");
+    const [dataset_id, file_id] = value.split("|");
+    return { dataset_id, file_id };
+  }
+  if (choice === "new") {
+    const body = { csv: newCsvText() };
+    if (batchForm.elements.save_new.checked && canUseStorage()) {
+      body.save_to_platform = true;
+      body.dataset_name = batchForm.elements.dataset_name.value.trim();
+    }
+    return body;
+  }
+  const file = batchForm.elements.file.files[0];
+  if (!file) throw new Error("Choose a CSV file to upload.");
+  const body = { csv: await file.text() };
+  if (batchForm.elements.save_upload.checked && canUseStorage()) {
+    body.save_to_platform = true;
+    body.dataset_name = file.name.replace(/\.csv$/i, "");
+  }
+  return body;
+}
+
+function savedNote(saved) {
+  storageSources = null; // read the list afresh next time
+  return `Saved to your Rocky Branches storage as "${saved.name}".`;
+}
+
+$("#storage-save-only").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const note = $("#storage-saved");
+  showError($("#batch-error"), "");
+  note.hidden = true;
+  button.disabled = true;
+  try {
+    const { saved } = await api("/api/platform/datasets", {
+      method: "POST",
+      body: {
+        csv: newCsvText(),
+        name: batchForm.elements.dataset_name.value.trim(),
+        radius_m: numberField(batchForm, "radius_km", "Road distance") * 1000,
+        tons_per_person: numberField(batchForm, "tons_per_person", "Tons per person"),
+      },
+    });
+    note.textContent = savedNote(saved);
+    note.hidden = false;
+  } catch (error) {
+    showError($("#batch-error"), error.message);
+  } finally {
+    button.disabled = !canUseStorage();
+  }
+});
+
+batchForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const button = form.querySelector("button[type=submit]");
   showError($("#batch-error"), "");
+  $("#storage-saved").hidden = true;
   button.disabled = true;
   try {
     const created = await api("/api/batches", {
       method: "POST",
       body: {
         label: form.elements.label.value.trim(),
-        csv: await form.elements.file.files[0].text(),
+        ...(await sitesPayload()),
         radius_m: numberField(form, "radius_km", "Road distance") * 1000,
         tons_per_person: numberField(form, "tons_per_person", "Tons per person"),
       },
     });
+    const choice = sourceChoice();
     form.reset();
+    // Keep the source the customer was using; reset() puts the first back.
+    form.querySelector(`input[name=source][value="${choice}"]`).checked = true;
+    updateStorageAvailability();
     showBatch(created);
     runBatch();
   } catch (error) {
@@ -847,6 +1004,7 @@ function showWorkspace(workspace) {
   $("#workspace-form-guest").hidden = tenantWorkspace;
   $("#workspace-form-tenant").hidden = !tenantWorkspace;
   $("#workspace-copy-key").textContent = copyKeyLabel();
+  updateStorageAvailability();
   if (workspace) {
     showAccount({
       email: workspace.account && workspace.account.email,
