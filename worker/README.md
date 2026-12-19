@@ -31,7 +31,7 @@ sites from a CSV. What it keeps is private to each user: see
 ## Layout
 
 - `src/entry.py` — Worker entrypoint; the route list is at the top of the file
-- `public/` — the map page (static files, served without running the Worker)
+- `public/` — the map page (static files, served without running the Worker). `public/_headers` lets only this tool and the Rocky Branches platform (its service window) show the page in a frame
 - `public/vendor/` — the built [rb-viz](https://github.com/rockybranches/rb-viz)
   files the map page draws with (see "Shared map components" below)
 - `src/rbnet/grid.py` — the national grid and projection

@@ -1,0 +1,8 @@
+# Headers for the map page and its files (Cloudflare serves them; see the
+# "assets" block in wrangler.jsonc). The Worker's own answers set theirs.
+#
+# Only this tool's own pages and the Rocky Branches platform may show the map
+# page in a frame: the platform opens it in its service window. Any other site
+# trying to frame it gets a blank box.
+/*
+  Content-Security-Policy: frame-ancestors 'self' https://app.rockybranches.com

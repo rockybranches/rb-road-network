@@ -7,6 +7,23 @@ const { addBasemaps, bandedArea, buttonControl, labeledPin, downloadMapPng, stat
 const { BAND_COLORS, TOKENS, esc, fixed: fmt, slug } = RBViz;
 
 const $ = (selector) => document.querySelector(selector);
+
+// Shown in the Rocky Branches platform's service window, a link to another
+// site opens a tab of its own: the window doesn't let a framed page send the
+// platform somewhere else, and most sites (sign-in among them) refuse to be
+// shown in a frame.
+if (window.top !== window) {
+  document.addEventListener(
+    "click",
+    (event) => {
+      const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+      if (!link || link.target || new URL(link.href, location.href).origin === location.origin) return;
+      link.target = "_blank";
+      link.rel = "noopener";
+    },
+    true,
+  );
+}
 const when = (iso) =>
   new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 
