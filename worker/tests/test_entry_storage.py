@@ -29,7 +29,7 @@ def test_a_signed_in_customer_sees_only_their_own_csvs(h):
     body = listed.json()
     assert [s["datasetId"] for s in body["sources"]] == [mine["datasetId"]]
     assert body["sources"][0]["filename"] == "georgia.csv"
-    assert body["datasets_url"].endswith("/datasets")
+    assert body["datasets_url"] == "https://app.rockybranches.com/data"
     # The platform was shown the visitor's own session.
     assert _subjects(h, "datasets") == [{"session": "alice"}]
 
@@ -197,3 +197,12 @@ def test_the_page_names_its_workspace_for_storage_too(h):
     assert alice.call("GET", "/api/platform/datasets", headers={"x-rb-workspace": shown}).status == 200
     moved = alice.call("GET", "/api/platform/datasets", headers={"x-rb-workspace": "elsewhere"})
     assert moved.status == 409
+
+
+def test_a_saved_csv_keeps_its_name_as_typed():
+    from rbnet.storage import filename_for
+
+    assert filename_for("Claude test sites (delete me)") == "Claude test sites (delete me).csv"
+    assert filename_for("Georgia/Alabama: sites") == "GeorgiaAlabama sites.csv"
+    assert filename_for("already.csv") == "already.csv"
+    assert filename_for("  ") == "sites.csv"
