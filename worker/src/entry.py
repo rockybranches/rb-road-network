@@ -1066,7 +1066,8 @@ class Default(WorkerEntrypoint):
 
     async def storage_list(self, session):
         listed = await self.storage_call(session, "datasets", st.read_list)
-        return {**listed, "datasets_url": self.links()["platform_url"] + "/datasets"}
+        # The platform's Data page, where the customer's datasets are listed.
+        return {**listed, "datasets_url": self.links()["platform_url"] + "/data"}
 
     async def storage_read(self, session, dataset_id, file_id):
         return await self.storage_call(session, "readDataset", st.read_file, dataset_id, file_id)

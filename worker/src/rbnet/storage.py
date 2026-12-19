@@ -110,7 +110,10 @@ def dataset_ref(data):
 
 
 def filename_for(name):
-    """A file name for a saved CSV, from the name the customer gave it."""
-    stem = "".join(c if c.isalnum() or c in "-_ ." else "_" for c in str(name or "")).strip(" ._")
-    stem = stem[:80] or "sites"
+    """A file name for a saved CSV, from the name the customer gave it.
+
+    It keeps the name as typed, brackets and all, and leaves out only what
+    a file name can't hold (slashes, control characters, and the like)."""
+    kept = "".join(c for c in str(name or "") if c.isalnum() or c in "-_ .()[],&'+")
+    stem = " ".join(kept.split()).strip(" .")[:80] or "sites"
     return stem if stem.lower().endswith(".csv") else f"{stem}.csv"
